@@ -489,8 +489,8 @@ private:
     QGroupBox *m_extTriggerGroup = nullptr;
     QGroupBox *m_strobeGroup = nullptr;
 
-    // Right panel
-    QTabWidget *m_rightTabs = nullptr;
+    // Left tab group
+    QTabWidget *m_leftTabs = nullptr;
 
     // Ruler
     QLineEdit *m_editRulerLen = nullptr;

@@ -686,7 +686,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_spinStrobeDelay = ui->m_spinStrobeDelay;
     m_spinStrobeWidth = ui->m_spinStrobeWidth;
     m_cncControlPanel = ui->m_cncControlPanel;
-    m_rightTabs = ui->m_rightTabs;
+    m_leftTabs = ui->m_leftTabs;
     m_editRulerLen = ui->m_editRulerLen;
     m_lblRulerPx = ui->m_lblRulerPx;
     m_spinRulerCalib = ui->m_spinRulerCalib;
@@ -717,17 +717,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_videoLabel->setFocusPolicy(Qt::StrongFocus);
     m_videoLabel->setMouseTracking(true);
     updateVideoCursor();
-    m_mainSplitter->setSizes({400, 1000});
+    m_mainSplitter->setSizes({440, 1000});
     m_triggerBg->setId(m_rbContinuous, 0);
     m_triggerBg->setId(m_rbSoftware, 1);
     m_triggerBg->setId(m_rbHardware, 2);
     m_intensityChart->hide();
-    m_rulerTabIndex = m_rightTabs->indexOf(ui->rulerPage);
-    m_colorPickerTabIndex = m_rightTabs->indexOf(m_tabColorPicker);
-    m_rightTabs->setTabVisible(m_colorPickerTabIndex, false);
     createCameraConnectionPanel();
-    createPythonConsole();
-    startPythonInterpreter();
 
     // Status bar labels (added at runtime)
     m_cursorCoordsLabel = new QLabel("Cursor: --");
@@ -740,37 +735,39 @@ MainWindow::MainWindow(QWidget *parent)
     m_framesMosaicLabel = new QLabel("Mosaic Frames: 0");
     statusBar()->addPermanentWidget(m_framesMosaicLabel);
 
-    // LED Controller (replaces ledPlaceholder in .ui)
+    // LED Controller (replaces ledPlaceholder in m_leftTabs)
     m_ledController = new LEDController(this);
-    int ledIdx = ui->hardwareTabs->indexOf(ui->ledPlaceholder);
-    ui->hardwareTabs->removeTab(ledIdx);
-    ui->hardwareTabs->insertTab(ledIdx, m_ledController->widget(), "LED");
+    int ledIdx = m_leftTabs->indexOf(ui->ledPlaceholder);
+    m_leftTabs->removeTab(ledIdx);
+    m_leftTabs->insertTab(ledIdx, m_ledController->widget(), "LED");
 
-    // Saved Waypoints / Specimen Bookmarks tab
+    // Saved Waypoints tab
     m_waypointPanel = new WaypointPanel(this);
     {
         const QDir projectDir(resolveProjectBaseDir());
         m_waypointPanel->setStoragePaths(projectDir.absoluteFilePath("waypoints.json"),
                                          projectDir.absoluteFilePath("waypoints"));
     }
-    ui->hardwareTabs->addTab(m_waypointPanel, "Waypoints");
+    m_leftTabs->insertTab(ledIdx + 1, m_waypointPanel, "Waypoints");
 
-    // Mosaic Scan configuration panel: always visible in the left-hand tool column
-    // rather than embedded inside the Mosaic tab.
-    auto *scanGroup = new QGroupBox("Mosaic Scan", ui->leftScrollContents);
-    auto *scanGroupLayout = new QVBoxLayout(scanGroup);
-    scanGroupLayout->setContentsMargins(6, 6, 6, 6);
-    m_scanPanel = new ScanConfigPanel(scanGroup);
-    scanGroupLayout->addWidget(m_scanPanel);
+    // Mosaic Scan configuration tab
+    auto *scanTab = new QWidget(m_leftTabs);
+    auto *scanTabLayout = new QVBoxLayout(scanTab);
+    scanTabLayout->setContentsMargins(6, 6, 6, 6);
+    m_scanPanel = new ScanConfigPanel(scanTab);
+    scanTabLayout->addWidget(m_scanPanel);
+    scanTabLayout->addStretch();
     connect(m_scanPanel, &ScanConfigPanel::startScanSignal, this, &MainWindow::startScan);
     connect(m_scanPanel, &ScanConfigPanel::cancelScanSignal, this, &MainWindow::cancelScan);
-    if (ui->leftLayout) {
-        const int hwIdx = ui->leftLayout->indexOf(ui->hardwareTabs);
-        if (hwIdx >= 0) {
-            ui->leftLayout->insertWidget(hwIdx + 1, scanGroup);
-        } else {
-            ui->leftLayout->addWidget(scanGroup);
-        }
+    m_leftTabs->insertTab(ledIdx + 2, scanTab, "Scan");
+
+    createPythonConsole();
+    startPythonInterpreter();
+
+    m_rulerTabIndex = m_leftTabs->indexOf(ui->rulerPage);
+    m_colorPickerTabIndex = m_leftTabs->indexOf(m_tabColorPicker);
+    if (m_colorPickerTabIndex >= 0) {
+        m_leftTabs->setTabVisible(m_colorPickerTabIndex, false);
     }
 
     m_actionSaveWaypoint = new QAction("Bookmark", this);
@@ -1101,16 +1098,16 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::createCameraConnectionPanel()
 {
-    if (m_cameraConnectionGroup || !ui || !ui->exposureGainPage) {
+    if (m_cameraConnectionGroup || !ui || !ui->exposureGainScrollContents) {
         return;
     }
 
-    auto *pageLayout = qobject_cast<QVBoxLayout *>(ui->exposureGainPage->layout());
+    auto *pageLayout = ui->exposureGainLayout;
     if (!pageLayout) {
         return;
     }
 
-    m_cameraConnectionGroup = new QGroupBox("Hardware Source (Camera & Stage)", ui->exposureGainPage);
+    m_cameraConnectionGroup = new QGroupBox("Hardware Source (Camera & Stage)", ui->exposureGainScrollContents);
     auto *form = new QFormLayout(m_cameraConnectionGroup);
 
     m_comboCameraMode = new QComboBox(m_cameraConnectionGroup);
@@ -1286,18 +1283,14 @@ void MainWindow::createPythonConsole()
         return;
     }
 
-    if (!ui || !ui->rulerPage) {
+    if (!m_leftTabs) {
         return;
     }
 
-    auto *rulerLayout = qobject_cast<QVBoxLayout *>(ui->rulerPage->layout());
-    if (!rulerLayout) {
-        return;
-    }
-
-    auto *pythonGroup = new QGroupBox("Python IDE", ui->rulerPage);
-    auto *pythonLayout = new QVBoxLayout(pythonGroup);
-    m_pythonIdeTabs = new QTabWidget(pythonGroup);
+    auto *pythonTab = new QWidget(m_leftTabs);
+    auto *pythonLayout = new QVBoxLayout(pythonTab);
+    pythonLayout->setContentsMargins(6, 6, 6, 6);
+    m_pythonIdeTabs = new QTabWidget(pythonTab);
     pythonLayout->addWidget(m_pythonIdeTabs);
 
     auto *replTab = new QWidget(m_pythonIdeTabs);
@@ -1337,9 +1330,8 @@ void MainWindow::createPythonConsole()
     connect(openButton, &QPushButton::clicked, this, &MainWindow::loadPythonScriptFromDisk);
     connect(runButton, &QPushButton::clicked, this, &MainWindow::runPythonScriptEditorContents);
 
-    // Place Python IDE at the bottom of the ruler page, above the spacer.
-    const int insertIndex = qMax(0, rulerLayout->count() - 1);
-    rulerLayout->insertWidget(insertIndex, pythonGroup);
+    // Add Python IDE as its own tab in the left-side tab group.
+    m_leftTabs->addTab(pythonTab, "Python");
 
     // Connect the editor's commandReady signal to run Python code
     connect(m_pythonEditor, QOverload<const QString &>::of(&PythonScintillaEditor::commandReady),
@@ -3380,10 +3372,13 @@ void MainWindow::onStrobeWidthChanged(int value) { m_camera->setStrobePulseWidth
 void MainWindow::onRulerToggled(bool checked)
 {
     m_rulerActive = checked;
-    m_rightTabs->setTabVisible(m_rulerTabIndex, checked);
+    const int rulerIdx = m_leftTabs ? m_leftTabs->indexOf(ui->rulerPage) : -1;
     if (checked) {
         cancelCameraPan();
-        m_rightTabs->setCurrentIndex(m_rulerTabIndex);
+        if (m_leftTabs && rulerIdx >= 0) {
+            m_leftTabs->setTabVisible(rulerIdx, true);
+            m_leftTabs->setCurrentIndex(rulerIdx);
+        }
         if (m_colorPickerActive)
             m_actionColorPicker->setChecked(false);
     } else {
@@ -3589,10 +3584,15 @@ void MainWindow::updateHistogramPointer(const QPointF &pos)
 void MainWindow::onColorPickerToggled(bool checked)
 {
     m_colorPickerActive = checked;
-    m_rightTabs->setTabVisible(m_colorPickerTabIndex, checked);
+    const int colorIdx = m_leftTabs ? m_leftTabs->indexOf(m_tabColorPicker) : -1;
+    if (m_leftTabs && colorIdx >= 0) {
+        m_leftTabs->setTabVisible(colorIdx, checked);
+    }
     if (checked) {
         cancelCameraPan();
-        m_rightTabs->setCurrentIndex(m_colorPickerTabIndex);
+        if (m_leftTabs && colorIdx >= 0) {
+            m_leftTabs->setCurrentIndex(colorIdx);
+        }
         if (m_rulerActive)
             m_actionRuler->setChecked(false);
     }
