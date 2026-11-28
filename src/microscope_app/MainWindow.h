@@ -226,8 +226,10 @@ private:
     void updateCameraCursorStatus(const QPointF &imagePos);
     void updateMosaicCursorStatus(double imgX, double imgY, double mmX, double mmY, bool inBounds);
     void clearCursorStatus();
-    QPointF getImageCoords(const QPointF &mousePos);
-    void centerStageOnImagePoint(const QPointF &imagePos);
+    QPointF getImageCoords(const QPointF &mousePos, bool clamp = false);
+    void updateVideoCursor();
+    void cancelCameraPan();
+    void dispatchCameraPanStep(bool forceFinal);
     void updateRulerStats();
     void updateIntensityProfile(QPointF p1, QPointF p2, const QImage *image = nullptr);
     void updateHistogram(const QImage &image);
@@ -396,9 +398,24 @@ private:
     // mosaic, recordings, and click-to-center stay aligned with the stage axes.
     bool m_microscopeInverted = false;
 
-    // Click-to-center visual indicator
-    QPointF m_clickCenterMarker;
-    qint64 m_clickCenterMarkerExpireMs = 0;
+    // Camera real-time drag-to-pan state & visual feedback
+    bool m_cameraPanning = false;
+    bool m_cameraPanMoved = false;
+    bool m_cameraPanHasOrigin = false;
+    bool m_cameraPanSentAny = false;
+    bool m_cameraPanWarned = false;
+    QPointF m_cameraPanStart;
+    QPointF m_cameraPanCurrent;
+    double m_cameraPanOriginXMm = 0.0;
+    double m_cameraPanOriginYMm = 0.0;
+    double m_cameraPanLastSentXMm = 0.0;
+    double m_cameraPanLastSentYMm = 0.0;
+    double m_cameraPanLastVecX = 0.0;
+    double m_cameraPanLastVecY = 0.0;
+    QPointF m_cameraPanFeedbackStart;
+    QPointF m_cameraPanFeedbackEnd;
+    qint64 m_cameraPanFeedbackExpireMs = 0;
+    QTimer m_cameraPanTimer;
 
     // Stage settings
     QVariantMap m_stageSettings;

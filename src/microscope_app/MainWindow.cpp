@@ -716,7 +716,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_videoLabel->installEventFilter(this);
     m_videoLabel->setFocusPolicy(Qt::StrongFocus);
     m_videoLabel->setMouseTracking(true);
-    m_videoLabel->setCursor(Qt::CrossCursor);
+    updateVideoCursor();
     m_mainSplitter->setSizes({400, 1000});
     m_triggerBg->setId(m_rbContinuous, 0);
     m_triggerBg->setId(m_rbSoftware, 1);
@@ -890,6 +890,14 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Param poll timer
     connect(&m_paramPollTimer, &QTimer::timeout, this, &MainWindow::pollCameraParams);
+
+    // Real-time camera drag-to-pan update timer (~20 Hz while dragging)
+    m_cameraPanTimer.setInterval(50);
+    connect(&m_cameraPanTimer, &QTimer::timeout, this, [this]() {
+        if (m_cameraPanning && m_cameraPanMoved) {
+            dispatchCameraPanStep(false);
+        }
+    });
 
     // Dead-man watchdog: if the window loses focus or Windows drops a WM_KEYUP,
     // immediately prune released keys and cancel continuous keyboard jogging.
@@ -1686,9 +1694,10 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
             return true;
         } else if (event->type() == QEvent::FocusOut) {
             clearKeyboardJog();
+            cancelCameraPan();
         } else if (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress) {
             auto *me = static_cast<QMouseEvent *>(event);
-            const QPointF pos = getImageCoords(me->position());
+            const QPointF pos = getImageCoords(me->position(), m_cameraPanning);
             if (pos.x() >= 0 && pos.y() >= 0) {
                 updateHistogramPointer(pos);
                 updateCameraCursorStatus(pos);
@@ -1699,10 +1708,12 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 clearCursorStatus();
             }
         } else if (event->type() == QEvent::Leave) {
-            m_hasHistogramPointer = false;
-            if (m_histogramWidget)
-                m_histogramWidget->clearPointerIntensity();
-            clearCursorStatus();
+            if (!m_cameraPanning) {
+                m_hasHistogramPointer = false;
+                if (m_histogramWidget)
+                    m_histogramWidget->clearPointerIntensity();
+                clearCursorStatus();
+            }
         }
 
         if (m_rulerActive) {
@@ -1755,16 +1766,57 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 if (pos.x() >= 0 && pos.y() >= 0)
                     updateColorPicker(pos);
             }
-        } else if (event->type() == QEvent::MouseButtonPress) {
+        } else if (event->type() == QEvent::MouseButtonPress ||
+                   event->type() == QEvent::MouseMove ||
+                   event->type() == QEvent::MouseButtonRelease) {
             auto *me = static_cast<QMouseEvent *>(event);
-            if (me->button() == Qt::LeftButton &&
-                !(me->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
-                m_videoLabel->setFocus();
-                const QPointF pos = getImageCoords(me->position());
-                if (pos.x() >= 0 && pos.y() >= 0) {
-                    centerStageOnImagePoint(pos);
+            if (event->type() == QEvent::MouseButtonPress) {
+                if (me->button() == Qt::RightButton && m_cameraPanning) {
+                    cancelCameraPan();
                     return true;
                 }
+                if (me->button() == Qt::LeftButton &&
+                    !(me->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
+                    m_videoLabel->setFocus();
+                    const QPointF pos = getImageCoords(me->position());
+                    if (pos.x() >= 0 && pos.y() >= 0) {
+                        m_cameraPanning = true;
+                        m_cameraPanMoved = false;
+                        m_cameraPanSentAny = false;
+                        m_cameraPanWarned = false;
+                        m_cameraPanHasOrigin = m_hasCncPosition;
+                        m_cameraPanOriginXMm = m_currentCncXMm;
+                        m_cameraPanOriginYMm = m_currentCncYMm;
+                        m_cameraPanLastSentXMm = m_currentCncXMm;
+                        m_cameraPanLastSentYMm = m_currentCncYMm;
+                        m_cameraPanLastVecX = 0.0;
+                        m_cameraPanLastVecY = 0.0;
+                        m_cameraPanStart = pos;
+                        m_cameraPanCurrent = pos;
+                        m_videoLabel->grabMouse();
+                        m_cameraPanTimer.start();
+                        updateVideoCursor();
+                        refreshVideoLabel();
+                        return true;
+                    }
+                }
+            } else if (event->type() == QEvent::MouseMove && m_cameraPanning) {
+                const QPointF pos = getImageCoords(me->position(), true);
+                if (pos.x() >= 0 && pos.y() >= 0) {
+                    m_cameraPanCurrent = pos;
+                    if (!m_cameraPanMoved &&
+                        std::hypot(m_cameraPanCurrent.x() - m_cameraPanStart.x(),
+                                   m_cameraPanCurrent.y() - m_cameraPanStart.y()) >= 3.0) {
+                        m_cameraPanMoved = true;
+                        dispatchCameraPanStep(false);
+                    }
+                    refreshVideoLabel();
+                }
+                return true;
+            } else if (event->type() == QEvent::MouseButtonRelease &&
+                       me->button() == Qt::LeftButton && m_cameraPanning) {
+                cancelCameraPan();
+                return true;
             }
         }
     } else if (m_mosaicPanel && watched == m_mosaicPanel->displayWidget()) {
@@ -1794,6 +1846,7 @@ void MainWindow::changeEvent(QEvent *event)
                   event->type() == QEvent::WindowStateChange)) {
         if (!isActiveWindow()) {
             clearKeyboardJog();
+            cancelCameraPan();
         }
     }
     QMainWindow::changeEvent(event);
@@ -1949,6 +2002,11 @@ void MainWindow::clearKeyboardJog()
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Escape) {
+        if (m_cameraPanning) {
+            cancelCameraPan();
+            event->accept();
+            return;
+        }
         if (!m_heldJogKeys.isEmpty() ||
             (m_cncControlPanel && m_cncControlPanel->isContinuousJogActive())) {
             clearKeyboardJog();
@@ -2095,21 +2153,96 @@ void MainWindow::refreshVideoLabel()
     }
 #endif
 
-    // Draw brief click-to-center target indicator
-    if (m_clickCenterMarkerExpireMs > 0 &&
-        QDateTime::currentMSecsSinceEpoch() < m_clickCenterMarkerExpireMs) {
+    // Draw active or recent camera drag-to-pan vector overlay
+    const bool showActivePan = m_cameraPanning &&
+        std::hypot(m_cameraPanCurrent.x() - m_cameraPanStart.x(),
+                   m_cameraPanCurrent.y() - m_cameraPanStart.y()) >= 3.0;
+    const bool showFeedbackPan = !showActivePan && m_cameraPanFeedbackExpireMs > 0 &&
+        QDateTime::currentMSecsSinceEpoch() < m_cameraPanFeedbackExpireMs;
+    if (showActivePan || showFeedbackPan) {
+        const QPointF p0 = showActivePan ? m_cameraPanStart : m_cameraPanFeedbackStart;
+        const QPointF p1 = showActivePan ? m_cameraPanCurrent : m_cameraPanFeedbackEnd;
+        const QColor lineColor = showActivePan ? QColor(0, 229, 255, 235) : QColor(0, 229, 255, 175);
+
         QPainter painter(&display);
         painter.setRenderHint(QPainter::Antialiasing);
-        const QPointF center(display.width() / 2.0, display.height() / 2.0);
-        painter.setPen(QPen(QColor(0, 229, 255, 160), 1.5, Qt::DashLine));
-        painter.drawLine(m_clickCenterMarker, center);
-        painter.setPen(QPen(QColor(0, 229, 255, 230), 2.0));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawEllipse(m_clickCenterMarker, 12.0, 12.0);
-        painter.drawLine(QPointF(m_clickCenterMarker.x() - 18.0, m_clickCenterMarker.y()),
-                         QPointF(m_clickCenterMarker.x() + 18.0, m_clickCenterMarker.y()));
-        painter.drawLine(QPointF(m_clickCenterMarker.x(), m_clickCenterMarker.y() - 18.0),
-                         QPointF(m_clickCenterMarker.x(), m_clickCenterMarker.y() + 18.0));
+
+        // Anchor dot where the user grabbed the image
+        painter.setPen(QPen(lineColor, 2.0));
+        painter.setBrush(QColor(0, 229, 255, showActivePan ? 100 : 60));
+        painter.drawEllipse(p0, 6.0, 6.0);
+
+        // Drag line
+        painter.setPen(QPen(lineColor, 2.0, showActivePan ? Qt::SolidLine : Qt::DashLine));
+        painter.drawLine(p0, p1);
+
+        // Arrowhead at p1
+        const double vx = p1.x() - p0.x();
+        const double vy = p1.y() - p0.y();
+        const double len = std::hypot(vx, vy);
+        if (len >= 6.0) {
+            const double ux = vx / len;
+            const double uy = vy / len;
+            const double headLen = std::min(16.0, len * 0.4);
+            const double headW = headLen * 0.45;
+            const QPointF base(p1.x() - ux * headLen, p1.y() - uy * headLen);
+            const QPointF left(base.x() - uy * headW, base.y() + ux * headW);
+            const QPointF right(base.x() + uy * headW, base.y() - ux * headW);
+            painter.setBrush(lineColor);
+            painter.setPen(Qt::NoPen);
+            painter.drawPolygon(QPolygonF({p1, left, right}));
+        }
+
+        // Live pan displacement readout while dragging
+        if (showActivePan) {
+            QString badge;
+            const double scaleX = scanScaleXPxPerMm();
+            const double scaleY = scanScaleYPxPerMm();
+            if (scaleX > 0.0 && scaleY > 0.0) {
+                const double du = -vx;
+                const double dv = -vy;
+                double stageDu = du;
+                double stageDv = dv;
+                const int rot = ((m_scanCameraRotationDeg % 360) + 360) % 360;
+                if (rot == 90) {
+                    stageDu = -dv;
+                    stageDv = du;
+                } else if (rot == 180) {
+                    stageDu = -du;
+                    stageDv = -dv;
+                } else if (rot == 270) {
+                    stageDu = dv;
+                    stageDv = -du;
+                }
+                const double dxMm = stageDu / scaleX;
+                const double dyMm = stageDv / scaleY;
+                badge = QString("Pan: dX %1%2, dY %3%4 mm")
+                            .arg(dxMm >= 0 ? "+" : "").arg(dxMm, 0, 'f', 3)
+                            .arg(dyMm >= 0 ? "+" : "").arg(dyMm, 0, 'f', 3);
+            } else {
+                badge = QString("Pan: (%1, %2) px (uncalibrated)")
+                            .arg(vx, 0, 'f', 0).arg(vy, 0, 'f', 0);
+            }
+            QFont font = painter.font();
+            font.setPointSize(11);
+            font.setBold(true);
+            painter.setFont(font);
+            const QRect textRect = painter.fontMetrics().boundingRect(badge);
+            double bx = p1.x() + 14.0;
+            double by = p1.y() - 14.0;
+            if (bx + textRect.width() + 12.0 > display.width())
+                bx = p1.x() - textRect.width() - 24.0;
+            if (by - textRect.height() - 8.0 < 0.0)
+                by = p1.y() + textRect.height() + 16.0;
+            const QRectF bgRect(bx - 6.0, by - textRect.height() - 4.0,
+                                textRect.width() + 12.0, textRect.height() + 8.0);
+            painter.setBrush(QColor(12, 18, 28, 200));
+            painter.setPen(QPen(lineColor, 1.0));
+            painter.drawRoundedRect(bgRect, 4.0, 4.0);
+            painter.setPen(QColor(235, 250, 255));
+            painter.drawText(QPointF(bx, by - 2.0), badge);
+        }
+
         painter.end();
     }
 
@@ -2121,7 +2254,7 @@ void MainWindow::refreshVideoLabel()
     }
 }
 
-QPointF MainWindow::getImageCoords(const QPointF &mousePos)
+QPointF MainWindow::getImageCoords(const QPointF &mousePos, bool clamp)
 {
     if (m_currentPixmap.isNull()) return {-1, -1};
 
@@ -2141,10 +2274,46 @@ QPointF MainWindow::getImageCoords(const QPointF &mousePos)
 
     double mx = mousePos.x();
     double my = mousePos.y();
-    if (mx < offX || mx > offX + drawnW || my < offY || my > offY + drawnH)
+    if (clamp) {
+        mx = std::clamp(mx, offX, offX + drawnW);
+        my = std::clamp(my, offY, offY + drawnH);
+    } else if (mx < offX || mx > offX + drawnW || my < offY || my > offY + drawnH) {
         return {-1, -1};
+    }
 
     return {(mx - offX) / scale, (my - offY) / scale};
+}
+
+void MainWindow::updateVideoCursor()
+{
+    if (!m_videoLabel)
+        return;
+    if (m_rulerActive || m_colorPickerActive) {
+        m_videoLabel->setCursor(Qt::CrossCursor);
+    } else if (m_cameraPanning) {
+        m_videoLabel->setCursor(Qt::ClosedHandCursor);
+    } else {
+        m_videoLabel->setCursor(Qt::OpenHandCursor);
+    }
+}
+
+void MainWindow::cancelCameraPan()
+{
+    if (!m_cameraPanning)
+        return;
+    const bool hadSent = m_cameraPanSentAny;
+    m_cameraPanTimer.stop();
+    m_cameraPanning = false;
+    m_cameraPanMoved = false;
+    m_cameraPanSentAny = false;
+    if (QWidget::mouseGrabber() == m_videoLabel) {
+        m_videoLabel->releaseMouse();
+    }
+    if (hadSent && m_cncControlPanel) {
+        m_cncControlPanel->cancelLivePan();
+    }
+    updateVideoCursor();
+    refreshVideoLabel();
 }
 
 void MainWindow::clearCursorStatus()
@@ -2224,41 +2393,73 @@ void MainWindow::updateMosaicCursorStatus(double imgX, double imgY, double mmX, 
             .arg(mmY, 0, 'f', 2));
 }
 
-void MainWindow::centerStageOnImagePoint(const QPointF &imagePos)
+void MainWindow::dispatchCameraPanStep(bool forceFinal)
 {
     if (!m_cncControlPanel || m_currentPixmap.isNull())
         return;
 
     if (m_isScanning) {
-        log("Click-to-Center ignored: a mosaic scan is in progress.");
+        if (!m_cameraPanWarned) {
+            m_cameraPanWarned = true;
+            log("Camera Pan ignored: a mosaic scan is in progress.");
+        }
         return;
     }
     if (m_cncControlPanel->isAutofocusActive()) {
-        log("Click-to-Center ignored: autofocus is running.");
+        if (!m_cameraPanWarned) {
+            m_cameraPanWarned = true;
+            log("Camera Pan ignored: autofocus is running.");
+        }
         return;
     }
 
     const double scaleX = scanScaleXPxPerMm();
     const double scaleY = scanScaleYPxPerMm();
     if (scaleX <= 0.0 || scaleY <= 0.0) {
-        const QString msg = QStringLiteral("Click-to-Center requires ruler calibration first.");
-        log(msg);
-        statusBar()->showMessage(msg, 4000);
+        if (!m_cameraPanWarned) {
+            m_cameraPanWarned = true;
+            const QString msg = QStringLiteral("Camera Pan requires ruler calibration first.");
+            log(msg);
+            statusBar()->showMessage(msg, 4000);
+        }
         return;
     }
 
     if (!m_cncControlPanel->isStageConnected() || !m_cncControlPanel->hasControllerStatus()) {
-        const QString msg = QStringLiteral("Click-to-Center: CNC stage is not connected.");
-        log(msg);
-        statusBar()->showMessage(msg, 4000);
+        if (!m_cameraPanWarned) {
+            m_cameraPanWarned = true;
+            const QString msg = QStringLiteral("Camera Pan: CNC stage is not connected.");
+            log(msg);
+            statusBar()->showMessage(msg, 4000);
+        }
         return;
     }
 
-    const double du = imagePos.x() - (m_currentPixmap.width() / 2.0);
-    const double dv = imagePos.y() - (m_currentPixmap.height() / 2.0);
+    if (!m_cameraPanHasOrigin) {
+        if (!m_hasCncPosition) {
+            if (!m_cameraPanWarned) {
+                m_cameraPanWarned = true;
+                const QString msg = QStringLiteral("Camera Pan: waiting for stage position.");
+                log(msg);
+                statusBar()->showMessage(msg, 4000);
+            }
+            return;
+        }
+        m_cameraPanHasOrigin = true;
+        m_cameraPanOriginXMm = m_currentCncXMm;
+        m_cameraPanOriginYMm = m_currentCncYMm;
+        m_cameraPanLastSentXMm = m_currentCncXMm;
+        m_cameraPanLastSentYMm = m_currentCncYMm;
+    }
 
-    // Map clicked image offset into stage axes, accounting for any configured
-    // camera rotation (same convention as orientScanCompositeFrame).
+    // Real-time grab-and-drag panning: compute absolute target stage position from
+    // the press-time stage origin + total drag offset.  Using an absolute target
+    // eliminates feedback/overshoot as the live image shifts under the cursor.
+    const double dragDu = m_cameraPanCurrent.x() - m_cameraPanStart.x();
+    const double dragDv = m_cameraPanCurrent.y() - m_cameraPanStart.y();
+    const double du = -dragDu;
+    const double dv = -dragDv;
+
     double stageDu = du;
     double stageDv = dv;
     const int rot = ((m_scanCameraRotationDeg % 360) + 360) % 360;
@@ -2273,31 +2474,41 @@ void MainWindow::centerStageOnImagePoint(const QPointF &imagePos)
         stageDv = -du;
     }
 
-    // Incoming frames are already normalized to canonical top-down orientation
-    // (Inverted mode flips frames vertically in frameReady), where +X shifts
-    // image features left (-u) and +Y shifts image features up (-v).  So
-    // centering (du, dv) always moves the stage by (+du / scaleX, +dv / scaleY).
-    double dxMm = stageDu / scaleX;
-    double dyMm = stageDv / scaleY;
+    double targetX = m_cameraPanOriginXMm + stageDu / scaleX;
+    double targetY = m_cameraPanOriginYMm + stageDv / scaleY;
 
     constexpr double kSoftLimitMarginMm = 0.5;
     const double stageW = m_stageSettings.value("stage_width_mm").toDouble();
     const double stageH = m_stageSettings.value("stage_height_mm").toDouble();
-    if (m_hasCncPosition && stageW > 2.0 * kSoftLimitMarginMm &&
-        m_currentCncXMm >= -1.0 && m_currentCncXMm <= stageW + 1.0) {
-        const double clampedX = std::clamp(m_currentCncXMm + dxMm,
-                                           kSoftLimitMarginMm, stageW - kSoftLimitMarginMm);
-        dxMm = clampedX - m_currentCncXMm;
+    if (stageW > 2.0 * kSoftLimitMarginMm &&
+        m_cameraPanOriginXMm >= -1.0 && m_cameraPanOriginXMm <= stageW + 1.0) {
+        targetX = std::clamp(targetX, kSoftLimitMarginMm, stageW - kSoftLimitMarginMm);
     }
-    if (m_hasCncPosition && stageH > 2.0 * kSoftLimitMarginMm &&
-        m_currentCncYMm >= -1.0 && m_currentCncYMm <= stageH + 1.0) {
-        const double clampedY = std::clamp(m_currentCncYMm + dyMm,
-                                           kSoftLimitMarginMm, stageH - kSoftLimitMarginMm);
-        dyMm = clampedY - m_currentCncYMm;
+    if (stageH > 2.0 * kSoftLimitMarginMm &&
+        m_cameraPanOriginYMm >= -1.0 && m_cameraPanOriginYMm <= stageH + 1.0) {
+        targetY = std::clamp(targetY, kSoftLimitMarginMm, stageH - kSoftLimitMarginMm);
     }
 
-    if (std::hypot(dxMm, dyMm) < 0.001)
+    const double stepX = targetX - m_cameraPanLastSentXMm;
+    const double stepY = targetY - m_cameraPanLastSentYMm;
+    const double stepDist = std::hypot(stepX, stepY);
+    const double minStepMm = forceFinal ? 0.001 : 0.005;
+    if (stepDist < minStepMm) {
         return;
+    }
+
+    // If the user sharply reversed drag direction while the stage is still
+    // travelling toward an earlier target, issue 0x85 before redirecting so the
+    // reversal feels instant instead of finishing the old move first.
+    bool cancelFirst = false;
+    if (m_cameraPanSentAny) {
+        const double lagDist = std::hypot(m_cameraPanLastSentXMm - m_currentCncXMm,
+                                          m_cameraPanLastSentYMm - m_currentCncYMm);
+        const double dot = stepX * m_cameraPanLastVecX + stepY * m_cameraPanLastVecY;
+        if (lagDist > 0.05 && dot < 0.0 && stepDist > 0.02) {
+            cancelFirst = true;
+        }
+    }
 
     m_heldJogKeys.clear();
     m_physicallyHeldJogKeys.clear();
@@ -2305,21 +2516,13 @@ void MainWindow::centerStageOnImagePoint(const QPointF &imagePos)
     m_jogWatchdogTimer.stop();
 
     const int feedrate = m_cncControlPanel->feedrate();
-    m_cncControlPanel->sendRelativeXyJog(dxMm, dyMm, feedrate);
+    m_cncControlPanel->sendLivePanTargetXy(targetX, targetY, feedrate, cancelFirst);
 
-    m_clickCenterMarker = imagePos;
-    m_clickCenterMarkerExpireMs = QDateTime::currentMSecsSinceEpoch() + 650;
-    refreshVideoLabel();
-
-    const QString msg = QString("Click-to-Center: px(%1, %2) -> dX=%3 mm, dY=%4 mm (scale %5/%6 px/mm)")
-                            .arg(du, 0, 'f', 0)
-                            .arg(dv, 0, 'f', 0)
-                            .arg(dxMm, 0, 'f', 3)
-                            .arg(dyMm, 0, 'f', 3)
-                            .arg(scaleX, 0, 'f', 1)
-                            .arg(scaleY, 0, 'f', 1);
-    log(msg);
-    statusBar()->showMessage(msg, 3000);
+    m_cameraPanLastSentXMm = targetX;
+    m_cameraPanLastSentYMm = targetY;
+    m_cameraPanLastVecX = stepX;
+    m_cameraPanLastVecY = stepY;
+    m_cameraPanSentAny = true;
 }
 
 // ---------- Camera ----------
@@ -3179,6 +3382,7 @@ void MainWindow::onRulerToggled(bool checked)
     m_rulerActive = checked;
     m_rightTabs->setTabVisible(m_rulerTabIndex, checked);
     if (checked) {
+        cancelCameraPan();
         m_rightTabs->setCurrentIndex(m_rulerTabIndex);
         if (m_colorPickerActive)
             m_actionColorPicker->setChecked(false);
@@ -3189,6 +3393,7 @@ void MainWindow::onRulerToggled(bool checked)
         m_intensityChart->hide();
         m_chkShowProfile->setChecked(false);
     }
+    updateVideoCursor();
 }
 
 void MainWindow::calibrateRuler()
@@ -3386,10 +3591,12 @@ void MainWindow::onColorPickerToggled(bool checked)
     m_colorPickerActive = checked;
     m_rightTabs->setTabVisible(m_colorPickerTabIndex, checked);
     if (checked) {
+        cancelCameraPan();
         m_rightTabs->setCurrentIndex(m_colorPickerTabIndex);
         if (m_rulerActive)
             m_actionRuler->setChecked(false);
     }
+    updateVideoCursor();
 }
 
 #if MICROSCOPE_ENABLE_YOLO

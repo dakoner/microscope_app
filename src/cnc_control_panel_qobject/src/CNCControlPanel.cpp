@@ -75,7 +75,8 @@ CNCControlPanel::CNCControlPanel(QWidget *parent)
 
     m_jogDispatchTimer.setSingleShot(true);
     connect(&m_jogDispatchTimer, &QTimer::timeout, this, &CNCControlPanel::dispatchContinuousJog);
-    connect(&m_jogContinueTimer, &QTimer::timeout, this, &CNCControlPanel::checkContinuousJogContinuation);
+    m_panDispatchTimer.setSingleShot(true);
+    connect(&m_panDispatchTimer, &QTimer::timeout, this, &CNCControlPanel::dispatchPendingPan);
     connect(&m_jogStopTimer, &QTimer::timeout, this, &CNCControlPanel::retryPendingJogStop);
 
     refreshSerialPorts();
@@ -533,10 +534,6 @@ void CNCControlPanel::parseStatus(const QString &statusStr)
             (parts[0] == QLatin1String("Alarm") || parts[0] == QLatin1String("Check"))) {
             cancelAutofocus(QString("Autofocus aborted: the controller reported %1.").arg(parts[0]));
         }
-        if (m_continuousJogActive &&
-            (parts[0] == QLatin1String("Jog") || parts[0] == QLatin1String("Run"))) {
-            m_jogSawRunning = true;
-        }
         if (m_jogStopPending) {
             if (parts[0] == QLatin1String("Jog")) {
                 // Controller is still jogging after release: re-issue 0x85 immediately.
@@ -581,6 +578,8 @@ void CNCControlPanel::onSerialStatusChanged(bool connected)
         m_pendingScanEvents.clear();
         m_lastState.clear();
         m_statusPollTimer.stop();
+        m_panDispatchTimer.stop();
+        m_pendingPanCmd.clear();
         stopContinuousJog();
         cancelAutofocus(QStringLiteral("Autofocus aborted: the stage link went down."));
     } else {
@@ -754,6 +753,8 @@ void CNCControlPanel::setStatusPollIntervalMs(int intervalMs)
 
 void CNCControlPanel::stop()
 {
+    m_panDispatchTimer.stop();
+    m_pendingPanCmd.clear();
     stopContinuousJog();
     cancelAutofocus(QStringLiteral("Autofocus aborted."));
     m_serialPollTimer.stop();
@@ -1124,6 +1125,8 @@ void CNCControlPanel::setContinuousJogVector(int dx, int dy, int dz, bool fineMo
     }
 
     const bool hadActiveJog = m_continuousJogActive;
+    m_panDispatchTimer.stop();
+    m_pendingPanCmd.clear();
     m_jogStopPending = false;
     m_jogStopTimer.stop();
     m_jogDx = dx;
@@ -1138,7 +1141,6 @@ void CNCControlPanel::setContinuousJogVector(int dx, int dy, int dz, bool fineMo
     const bool pureZ = (dx == 0 && dy == 0 && dz != 0);
     if (pureZ && !hadActiveJog) {
         m_jogDispatchTimer.stop();
-        m_jogContinueTimer.stop();
         const double mult = computeJogSpeedMultiplier(fineModifier);
         const double stepScale = (mult < 1.0) ? mult : 1.0;
         const double stepMm = std::max(0.001, m_zStepSize * stepScale);
@@ -1156,8 +1158,6 @@ void CNCControlPanel::setContinuousJogVector(int dx, int dy, int dz, bool fineMo
         // processes 0x85 before accepting the new $J= command.
         sendJogCancel();
         m_continuousJogActive = false;
-        m_jogSawRunning = false;
-        m_jogContinueTimer.stop();
         m_jogDispatchTimer.start(35);
     } else {
         m_jogDispatchTimer.stop();
@@ -1172,8 +1172,6 @@ void CNCControlPanel::dispatchContinuousJog()
         !isStageConnected() || !hasControllerStatus() ||
         m_focusPhase != FocusPhase::Inactive || !m_autofocusAllowed) {
         m_continuousJogActive = false;
-        m_jogSawRunning = false;
-        m_jogContinueTimer.stop();
         return;
     }
 
@@ -1183,33 +1181,33 @@ void CNCControlPanel::dispatchContinuousJog()
     // (~15 mm/min Normal, ~3 mm/min Fine/Shift, ~30 mm/min Fast when Z F=100).
     const int zFeed = std::clamp(static_cast<int>(std::lround(m_zFeedrate * 0.15 * mult)), 2, 60);
 
-    // Bound each continuous jog chunk to ~1.5 s of travel (capped at 10 mm XY / 0.5 mm Z)
-    // so even a dropped link stops quickly instead of running away across the stage.
-    const double maxXyChunkMm = std::clamp((xyFeed / 60.0) * 1.5, 0.5, 10.0);
-    const double maxZChunkMm = std::clamp((zFeed / 60.0) * 1.5, 0.05, 0.5);
+    // Send a single uninterrupted $J= move all the way to the soft-limit boundary
+    // (or a generous fallback if stage bounds are unknown) and rely on real-time
+    // 0x85 Jog Cancel on key release to decelerate smoothly to a stop.
+    // Z keeps a 5 mm safety ceiling to protect the objective.
+    constexpr double kDefaultXyMaxTravelMm = 100.0;
+    constexpr double kMaxZTravelMm = 5.0;
     constexpr double kSoftLimitMarginMm = 0.5;
     constexpr double kMinTravelMm = 0.005;
 
-    auto computeAxisTravel = [](int dir, double currentPos, double boundMax, double maxChunk) -> double {
+    auto computeAxisTravel = [](int dir, double currentPos, double boundMax) -> double {
         if (dir == 0) {
             return 0.0;
         }
-        double avail = maxChunk;
         if (boundMax > 2.0 * kSoftLimitMarginMm &&
             std::isfinite(currentPos) &&
             currentPos >= -1.0 && currentPos <= boundMax + 1.0) {
             if (dir > 0) {
-                avail = std::max(0.0, (boundMax - kSoftLimitMarginMm) - currentPos);
-            } else {
-                avail = std::max(0.0, currentPos - kSoftLimitMarginMm);
+                return std::max(0.0, (boundMax - kSoftLimitMarginMm) - currentPos);
             }
+            return std::max(0.0, currentPos - kSoftLimitMarginMm);
         }
-        return std::min(maxChunk, avail);
+        return kDefaultXyMaxTravelMm;
     };
 
-    double travelX = computeAxisTravel(m_jogDx, m_lastXPosition, m_stageWidthMm, maxXyChunkMm);
-    double travelY = computeAxisTravel(m_jogDy, m_lastYPosition, m_stageHeightMm, maxXyChunkMm);
-    double travelZ = (m_jogDz != 0) ? maxZChunkMm : 0.0;
+    double travelX = computeAxisTravel(m_jogDx, m_lastXPosition, m_stageWidthMm);
+    double travelY = computeAxisTravel(m_jogDy, m_lastYPosition, m_stageHeightMm);
+    double travelZ = (m_jogDz != 0) ? kMaxZTravelMm : 0.0;
 
     // Keep diagonal jogs at a true 45-degree angle unless one axis is already at its soft limit.
     if (m_jogDx != 0 && m_jogDy != 0) {
@@ -1234,8 +1232,6 @@ void CNCControlPanel::dispatchContinuousJog()
     if (axisTokens.isEmpty()) {
         // Already at the soft-limit boundary for all held axes.
         m_continuousJogActive = false;
-        m_jogSawRunning = false;
-        m_jogContinueTimer.stop();
         return;
     }
 
@@ -1248,33 +1244,9 @@ void CNCControlPanel::dispatchContinuousJog()
         feed = zFeed;
     }
 
-    const double chunkDistMm = std::sqrt(travelX * travelX + travelY * travelY + travelZ * travelZ);
-    const double expectedMs = (feed > 0) ? (60000.0 * chunkDistMm / feed) : 500.0;
-    m_jogMinChunkMs = std::max<qint64>(350, static_cast<qint64>(expectedMs * 0.7));
-    m_jogSawRunning = false;
-    m_jogChunkClock.restart();
-
     const QString cmd = QString("$J=G91 %1 F%2").arg(axisTokens.join(QLatin1Char(' '))).arg(feed);
     sendCommand(cmd);
     m_continuousJogActive = true;
-    m_jogContinueTimer.start(150);
-}
-
-void CNCControlPanel::checkContinuousJogContinuation()
-{
-    if (!m_continuousJogActive || (m_jogDx == 0 && m_jogDy == 0 && m_jogDz == 0)) {
-        m_jogContinueTimer.stop();
-        return;
-    }
-    // Wait until the controller actually ran the previous chunk (or enough time
-    // has passed) before queuing another chunk, so a stale Idle status right
-    // after dispatch never double-queues a second $J=.
-    const bool chunkFinished = m_jogSawRunning
-        ? (m_lastState == QLatin1String("Idle"))
-        : (m_lastState == QLatin1String("Idle") && m_jogChunkClock.elapsed() >= m_jogMinChunkMs);
-    if (chunkFinished && !m_waitingForOk && m_commandQueue.isEmpty()) {
-        dispatchContinuousJog();
-    }
 }
 
 void CNCControlPanel::retryPendingJogStop()
@@ -1303,7 +1275,6 @@ void CNCControlPanel::retryPendingJogStop()
 void CNCControlPanel::stopContinuousJog()
 {
     m_jogDispatchTimer.stop();
-    m_jogContinueTimer.stop();
     // Only send 0x85 Jog Cancel if a continuous sweep was actually active; a quick
     // pure-Z tap (m_zHoldPending) should finish its exact fine Z step cleanly.
     const bool needsCancel = m_continuousJogActive;
@@ -1313,7 +1284,6 @@ void CNCControlPanel::stopContinuousJog()
     m_jogFineModifier = false;
     m_continuousJogActive = false;
     m_zHoldPending = false;
-    m_jogSawRunning = false;
     if (needsCancel) {
         m_jogStopPending = true;
         m_jogStopClock.restart();
@@ -1328,7 +1298,8 @@ void CNCControlPanel::stopContinuousJog()
 void CNCControlPanel::sendRelativeXyJog(double dxMm, double dyMm, int feedrate)
 {
     m_jogDispatchTimer.stop();
-    m_jogContinueTimer.stop();
+    m_panDispatchTimer.stop();
+    m_pendingPanCmd.clear();
     m_jogStopTimer.stop();
     const bool hadActiveContinuous = m_continuousJogActive;
     m_jogDx = 0;
@@ -1337,7 +1308,6 @@ void CNCControlPanel::sendRelativeXyJog(double dxMm, double dyMm, int feedrate)
     m_jogFineModifier = false;
     m_continuousJogActive = false;
     m_zHoldPending = false;
-    m_jogSawRunning = false;
     m_jogStopPending = false;
 
     if (hadActiveContinuous) {
@@ -1353,5 +1323,71 @@ void CNCControlPanel::sendRelativeXyJog(double dxMm, double dyMm, int feedrate)
         QTimer::singleShot(35, this, [this, cmd]() { sendCommand(cmd); });
     } else {
         sendCommand(cmd);
+    }
+}
+
+void CNCControlPanel::sendLivePanTargetXy(double targetXMm, double targetYMm, int feedrate, bool cancelFirst)
+{
+    if (!isStageConnected()) {
+        return;
+    }
+
+    m_jogDispatchTimer.stop();
+    m_jogStopTimer.stop();
+    const bool hadActiveContinuous = m_continuousJogActive;
+    m_jogDx = 0;
+    m_jogDy = 0;
+    m_jogDz = 0;
+    m_jogFineModifier = false;
+    m_continuousJogActive = false;
+    m_zHoldPending = false;
+    m_jogStopPending = false;
+
+    // Coalesce any unsent jog commands waiting in the host queue so the stage
+    // always tracks the latest cursor position instead of playing back stale steps.
+    for (int i = m_commandQueue.size() - 1; i >= 0; --i) {
+        if (m_commandQueue.at(i).startsWith(QLatin1String("$J="))) {
+            m_commandQueue.removeAt(i);
+        }
+    }
+
+    const int f = (feedrate > 0) ? feedrate : m_xyFeedrate;
+    const QString cmd = QString("$J=G90 X%1 Y%2 F%3")
+                            .arg(targetXMm, 0, 'f', 4)
+                            .arg(targetYMm, 0, 'f', 4)
+                            .arg(f);
+
+    if (cancelFirst || hadActiveContinuous) {
+        sendJogCancel();
+        m_pendingPanCmd = cmd;
+        m_panDispatchTimer.start(30);
+    } else if (m_panDispatchTimer.isActive()) {
+        m_pendingPanCmd = cmd;
+    } else {
+        sendCommand(cmd);
+    }
+}
+
+void CNCControlPanel::dispatchPendingPan()
+{
+    if (m_pendingPanCmd.isEmpty() || !isStageConnected()) {
+        m_pendingPanCmd.clear();
+        return;
+    }
+    const QString cmd = m_pendingPanCmd;
+    m_pendingPanCmd.clear();
+    sendCommand(cmd);
+}
+
+void CNCControlPanel::cancelLivePan()
+{
+    m_panDispatchTimer.stop();
+    m_pendingPanCmd.clear();
+    m_jogStopPending = true;
+    m_jogStopClock.restart();
+    sendJogCancel();
+    if (isStageConnected()) {
+        pollStatus();
+        m_jogStopTimer.start(50);
     }
 }

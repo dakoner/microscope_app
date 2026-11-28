@@ -68,6 +68,10 @@ public:
     // Single-shot relative XY jog (e.g. click-to-center) that clears any
     // pending continuous-jog stop retries so it is never cancelled prematurely.
     void sendRelativeXyJog(double dxMm, double dyMm, int feedrate = 0);
+    // Real-time drag-to-pan: coalesces queued $J=G90 targets and optionally
+    // issues 0x85 before redirecting on sharp direction reversals.
+    void sendLivePanTargetXy(double targetXMm, double targetYMm, int feedrate = 0, bool cancelFirst = false);
+    void cancelLivePan();
 
 signals:
     void logSignal(const QString &msg);
@@ -110,7 +114,7 @@ private slots:
     void onAutofocusClicked();
     void advanceAutofocus();
     void dispatchContinuousJog();
-    void checkContinuousJogContinuation();
+    void dispatchPendingPan();
     void retryPendingJogStop();
 
 private:
@@ -211,10 +215,10 @@ private:
     QCheckBox *m_holdToJogCheck = nullptr;
     QComboBox *m_jogSpeedCombo = nullptr;
     QTimer m_jogDispatchTimer;
-    QTimer m_jogContinueTimer;
+    QTimer m_panDispatchTimer;
     QTimer m_jogStopTimer;
-    QElapsedTimer m_jogChunkClock;
     QElapsedTimer m_jogStopClock;
+    QString m_pendingPanCmd;
     double m_stageWidthMm = 0.0;
     double m_stageHeightMm = 0.0;
     int m_jogDx = 0;
@@ -223,9 +227,7 @@ private:
     bool m_jogFineModifier = false;
     bool m_continuousJogActive = false;
     bool m_zHoldPending = false;
-    bool m_jogSawRunning = false;
     bool m_jogStopPending = false;
-    qint64 m_jogMinChunkMs = 0;
 };
 
 #endif // CNCCONTROLPANEL_H
