@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QSaveFile>
@@ -67,6 +68,7 @@ void WaypointPanel::setupUi()
     m_listWidget->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_listWidget->setMinimumHeight(200);
     m_listWidget->setAlternatingRowColors(true);
+    m_listWidget->installEventFilter(this);
     m_listWidget->viewport()->installEventFilter(this);
     mainLayout->addWidget(m_listWidget, 1);
 
@@ -389,6 +391,29 @@ bool WaypointPanel::updateWaypoint(const QString &id, double xMm, double yMm, do
     return false;
 }
 
+bool WaypointPanel::moveWaypointXY(const QString &id, double xMm, double yMm,
+                                   QString *movedNameOut)
+{
+    if (!std::isfinite(xMm) || !std::isfinite(yMm)) {
+        return false;
+    }
+    for (Waypoint &wp : m_waypoints) {
+        if (wp.id != id) {
+            continue;
+        }
+        wp.xMm = xMm;
+        wp.yMm = yMm;
+        if (movedNameOut) {
+            *movedNameOut = wp.name;
+        }
+        saveWaypoints();
+        rebuildList(wp.id);
+        emit waypointsChanged();
+        return true;
+    }
+    return false;
+}
+
 bool WaypointPanel::renameWaypoint(const QString &id, const QString &newName)
 {
     const QString cleaned = newName.trimmed();
@@ -555,6 +580,20 @@ QWidget *WaypointPanel::createRowWidget(const Waypoint &wp)
     });
     layout->addWidget(goBtn);
 
+    auto *delBtn = new QPushButton(QStringLiteral("×"));
+    delBtn->setObjectName(QStringLiteral("waypointRowDeleteButton"));
+    delBtn->setFixedWidth(26);
+    delBtn->setToolTip(QString("Delete waypoint '%1'").arg(wp.name));
+    connect(delBtn, &QPushButton::clicked, this, [this, wpId]() {
+        QTimer::singleShot(0, this, [this, wpId]() {
+            QString removedName;
+            if (removeWaypointByIdOrName(wpId, &removedName)) {
+                emit logSignal(QString("Waypoint deleted: '%1'").arg(removedName));
+            }
+        });
+    });
+    layout->addWidget(delBtn);
+
     return row;
 }
 
@@ -674,6 +713,13 @@ void WaypointPanel::onItemDoubleClicked(QListWidgetItem *item)
 
 bool WaypointPanel::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event && event->type() == QEvent::KeyPress && watched == m_listWidget) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_Delete || ke->key() == Qt::Key_Backspace) {
+            onDeleteSelectedClicked();
+            return true;
+        }
+    }
     if (event && event->type() == QEvent::MouseButtonPress) {
         auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton && (me->modifiers() & Qt::ControlModifier)) {

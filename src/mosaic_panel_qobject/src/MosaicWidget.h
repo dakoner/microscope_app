@@ -34,6 +34,8 @@ public:
     void setSelections(const QVector<QRectF> &imageRects);
     QVector<QRectF> selections() const { return m_selectedRects; }
     bool removeActiveSelection();
+    bool deleteActiveWaypoint();
+    QString activeWaypointId() const { return m_activeWaypointId; }
     void resetMosaic(int width, int height, int tileSize);
     void updateTile(int row, int col, const QImage &image);
     void beginUpdate();
@@ -48,6 +50,7 @@ signals:
     void selectionsChanged(const QVector<QRectF> &rects);
     void mouseMoved(double imgX, double imgY);
     void selectionMade(double x, double y, double w, double h);
+    void waypointMoved(const QString &waypointId, double imgX, double imgY);
     void waypointDeleteRequested(const QString &waypointId);
     void toggleViewRequested();
 
@@ -86,6 +89,7 @@ private:
     void drawAxes(QPainter &painter);
     void drawSelectionHandles(QPainter &painter);
     RectHit hitTestSelection(const QPointF &widgetPos) const;
+    int hitTestWaypointIndex(const QPointF &widgetPos) const;
     QString hitTestWaypoint(const QPointF &widgetPos) const;
     static Qt::CursorShape cursorForHandle(RectHandle handle);
 
@@ -103,6 +107,11 @@ private:
     bool m_isPanning = false;
     bool m_isSelecting = false;
     bool m_isEditingRect = false;
+    bool m_isDraggingWaypoint = false;
+    int m_dragWaypointIndex = -1;
+    QString m_activeWaypointId;
+    QPointF m_dragWaypointStartImgPos;
+    QPointF m_dragWaypointOrigImgPos;
     int m_activeRectIndex = -1;
     RectHandle m_editHandle = RectHandle::None;
     QPointF m_editStartImgPos;

@@ -42,6 +42,8 @@ public:
                          const QImage &snapshot = QImage());
     bool updateWaypoint(const QString &id, double xMm, double yMm, double zMm,
                         const QImage &snapshot = QImage());
+    bool moveWaypointXY(const QString &id, double xMm, double yMm,
+                        QString *movedNameOut = nullptr);
     bool renameWaypoint(const QString &id, const QString &newName);
     bool removeWaypointByIdOrName(const QString &idOrName, QString *removedNameOut = nullptr);
     void clearWaypoints();

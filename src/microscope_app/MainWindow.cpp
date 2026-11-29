@@ -699,6 +699,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_spinStrobeWidth = ui->m_spinStrobeWidth;
     m_cncControlPanel = ui->m_cncControlPanel;
     m_leftTabs = ui->m_leftTabs;
+    m_btnRulerToggle = ui->m_btnRulerToggle;
     m_editRulerLen = ui->m_editRulerLen;
     m_lblRulerPx = ui->m_lblRulerPx;
     m_spinRulerCalib = ui->m_spinRulerCalib;
@@ -710,7 +711,10 @@ MainWindow::MainWindow(QWidget *parent)
     m_chkShowProfile = ui->m_chkShowProfile;
     m_intensityChart = ui->m_intensityChart;
     m_histogramWidget = ui->m_histogramWidget;
+    m_btnColorPickerToggle = ui->m_btnColorPickerToggle;
     m_tabColorPicker = ui->m_tabColorPicker;
+    m_btnRecord = ui->m_btnRecord;
+    m_btnSnapshot = ui->m_btnSnapshot;
     m_actionStartCamera = ui->m_actionStartCamera;
     m_actionStopCamera = ui->m_actionStopCamera;
     m_actionRecord = ui->m_actionRecord;
@@ -719,10 +723,13 @@ MainWindow::MainWindow(QWidget *parent)
     m_actionRuler = ui->m_actionRuler;
     m_actionColorPicker = ui->m_actionColorPicker;
 
-    // Camera is started automatically; hide manual camera/home actions from UI.
+    // Camera is started automatically; hide manual camera/home actions and empty main toolbar.
     m_actionStartCamera->setVisible(false);
     m_actionStopCamera->setVisible(false);
     m_actionHomeAndRun->setVisible(false);
+    if (ui->mainToolbar) {
+        ui->mainToolbar->setVisible(false);
+    }
 
     // Post-setup customization
     m_videoLabel->installEventFilter(this);
@@ -764,23 +771,61 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Mosaic Scan configuration tab
     auto *scanTab = new QWidget(m_leftTabs);
+    scanTab->setObjectName("scanPage");
     auto *scanTabLayout = new QVBoxLayout(scanTab);
     scanTabLayout->setContentsMargins(6, 6, 6, 6);
+    m_btnBookmark = new QPushButton("Bookmark", scanTab);
+    m_btnBookmark->setObjectName("m_btnBookmark");
+    m_btnBookmark->setToolTip(
+        "Save current (X, Y, Z) stage position as a waypoint (Ctrl+B)");
+    scanTabLayout->addWidget(m_btnBookmark);
     m_scanPanel = new ScanConfigPanel(scanTab);
     scanTabLayout->addWidget(m_scanPanel);
     scanTabLayout->addStretch();
     connect(m_scanPanel, &ScanConfigPanel::startScanSignal, this, &MainWindow::startScan);
     connect(m_scanPanel, &ScanConfigPanel::cancelScanSignal, this, &MainWindow::cancelScan);
+    connect(m_scanPanel, &ScanConfigPanel::scanAreaFromWaypointsRequested, this,
+            [this](const QRectF &areaMm, bool append) {
+                QRectF rect = areaMm.normalized();
+                const double stageW = m_stageSettings["stage_width_mm"].toDouble();
+                const double stageH = m_stageSettings["stage_height_mm"].toDouble();
+                if (stageW > 0.0 && stageH > 0.0) {
+                    rect = rect.intersected(QRectF(0.0, 0.0, stageW, stageH));
+                }
+                if (rect.width() < 1e-3 || rect.height() < 1e-3) {
+                    log("Scan area from waypoints is empty or outside stage bounds.");
+                    return;
+                }
+                QVector<QRectF> areas;
+                if (append && m_scanPanel) {
+                    areas = m_scanPanel->scanAreas();
+                }
+                areas.append(rect);
+                if (m_mosaicPanel && m_rulerCalibration > 0.0) {
+                    m_mosaicPanel->setScanSelectionsMm(areas);
+                } else if (m_scanPanel) {
+                    m_scanPanel->updateScanAreas(areas);
+                }
+                const QString msg = QString("%1 scan area from waypoints: X %2-%3, Y %4-%5 mm (%6 x %7 mm).")
+                                        .arg(append ? QStringLiteral("Added") : QStringLiteral("Set"))
+                                        .arg(rect.left(), 0, 'f', 2)
+                                        .arg(rect.right(), 0, 'f', 2)
+                                        .arg(rect.top(), 0, 'f', 2)
+                                        .arg(rect.bottom(), 0, 'f', 2)
+                                        .arg(rect.width(), 0, 'f', 2)
+                                        .arg(rect.height(), 0, 'f', 2);
+                log(msg);
+                statusBar()->showMessage(msg, 4000);
+            });
     m_leftTabs->insertTab(ledIdx + 2, scanTab, "Scan");
+
+    // Detection & Tracking tab (YOLO Inference + CV Moving Object Tracker)
+    createTrackingTab(ledIdx + 3);
 
     createPythonConsole();
     startPythonInterpreter();
 
-    m_rulerTabIndex = m_leftTabs->indexOf(ui->rulerPage);
-    m_colorPickerTabIndex = m_leftTabs->indexOf(m_tabColorPicker);
-    if (m_colorPickerTabIndex >= 0) {
-        m_leftTabs->setTabVisible(m_colorPickerTabIndex, false);
-    }
+    m_imageAnalysisTabIndex = m_leftTabs->indexOf(ui->imageAnalysisPage);
 
     m_actionSaveWaypoint = new QAction("Bookmark", this);
     m_actionSaveWaypoint->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
@@ -788,9 +833,6 @@ MainWindow::MainWindow(QWidget *parent)
         "Save current (X, Y, Z) stage position as a waypoint (Ctrl+B)");
     if (ui->menuFile) {
         ui->menuFile->addAction(m_actionSaveWaypoint);
-    }
-    if (ui->mainToolbar) {
-        ui->mainToolbar->addAction(m_actionSaveWaypoint);
     }
 
     m_actionInvertedMode = new QAction("Inverted Microscope", this);
@@ -804,29 +846,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_actionInvertedMode, &QAction::toggled, this, &MainWindow::onMicroscopeModeChanged);
 
 #if MICROSCOPE_ENABLE_YOLO
-    // YOLO Inference Worker
+    // YOLO Inference Worker (controls live in the Tracking tab)
     m_yoloWorker = new YOLOInferenceWorker(this);
-
-    // Create YOLO inference toggle action
-    m_actionYoloInference = new QAction("YOLO Inference", this);
-    m_actionYoloInference->setCheckable(true);
-    m_actionYoloInference->setToolTip("Toggle real-time tardigrade detection");
-
-    // Add to main toolbar (create if needed)
-    QToolBar *toolbar = nullptr;
-    QList<QToolBar *> toolbars = findChildren<QToolBar *>();
-    if (!toolbars.isEmpty()) {
-        toolbar = toolbars.first();
-    } else {
-        toolbar = addToolBar("Main Toolbar");
-    }
-    
-    if (toolbar && !toolbar->actions().isEmpty()) {
-        toolbar->addSeparator();
-    }
-    if (toolbar) {
-        toolbar->addAction(m_actionYoloInference);
-    }
 #endif
 
     // Create picture-in-picture labels
@@ -1007,6 +1028,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_actionStopCamera->setEnabled(false);
     m_actionRecord->setEnabled(false);
     m_actionSnapshot->setEnabled(false);
+    if (m_btnRecord) m_btnRecord->setEnabled(false);
+    if (m_btnSnapshot) m_btnSnapshot->setEnabled(false);
     m_controlsGroup->setEnabled(false);
     m_triggerGroup->setEnabled(false);
     m_triggerParamsGroup->setEnabled(false);
@@ -1051,6 +1074,12 @@ void MainWindow::connectSignals()
     connect(m_actionStopCamera, &QAction::triggered, this, &MainWindow::onStopClicked);
     connect(m_actionRecord, &QAction::triggered, this, &MainWindow::onRecordClicked);
     connect(m_actionSnapshot, &QAction::triggered, this, &MainWindow::onSnapshotClicked);
+    if (m_btnRecord) {
+        connect(m_btnRecord, &QPushButton::clicked, this, &MainWindow::onRecordClicked);
+    }
+    if (m_btnSnapshot) {
+        connect(m_btnSnapshot, &QPushButton::clicked, this, &MainWindow::onSnapshotClicked);
+    }
     connect(m_actionHomeAndRun, &QAction::triggered, this, &MainWindow::onHomeAndRunClicked);
     connect(m_actionRuler, &QAction::toggled, this, &MainWindow::onRulerToggled);
     connect(m_actionColorPicker, &QAction::toggled, this, &MainWindow::onColorPickerToggled);
@@ -1059,15 +1088,61 @@ void MainWindow::connectSignals()
             onSaveWaypointRequested(QString());
         });
     }
+    if (m_btnBookmark) {
+        connect(m_btnBookmark, &QPushButton::clicked, this, [this]() {
+            onSaveWaypointRequested(QString());
+        });
+    }
 
 #if MICROSCOPE_ENABLE_YOLO
     // YOLO Inference
-    connect(m_actionYoloInference, &QAction::toggled, this, &MainWindow::onYoloToggled);
+    if (m_chkYoloInference) {
+        connect(m_chkYoloInference, &QCheckBox::toggled, this, &MainWindow::onYoloToggled);
+    }
+    if (m_spinYoloConf) {
+        connect(m_spinYoloConf, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                this, &MainWindow::onYoloConfChanged);
+    }
+    if (m_sliderYoloConf && m_spinYoloConf) {
+        connect(m_sliderYoloConf, &QSlider::valueChanged, this, [this](int val) {
+            m_spinYoloConf->setValue(val / 100.0);
+        });
+    }
     if (m_yoloWorker) {
         connect(m_yoloWorker, &YOLOInferenceWorker::detectionsReady, this, &MainWindow::onDetectionsReady);
         connect(m_yoloWorker, &YOLOInferenceWorker::errorOccurred, this, &MainWindow::onYoloError);
     }
 #endif
+
+    // Moving Object Tracker (CV)
+    if (m_chkMotionTrack) {
+        connect(m_chkMotionTrack, &QCheckBox::toggled, this, &MainWindow::onMotionTrackToggled);
+    }
+    if (m_chkMotionTrails) {
+        connect(m_chkMotionTrails, &QCheckBox::toggled, this, [this](bool checked) {
+            m_motionShowTrails = checked;
+            refreshVideoLabel();
+        });
+    }
+    if (m_btnMotionReset) {
+        connect(m_btnMotionReset, &QPushButton::clicked, this, &MainWindow::onMotionTrackResetClicked);
+    }
+    if (m_btnStopFollow) {
+        connect(m_btnStopFollow, &QPushButton::clicked, this, [this]() {
+            stopFollowingTrack(QStringLiteral("Stage follow stopped."));
+        });
+    }
+    if (m_motionTracksList) {
+        connect(m_motionTracksList, &QListWidget::itemClicked,
+                this, &MainWindow::onMotionTrackItemClicked);
+    }
+    for (QSpinBox *sb : {m_spinMotionThresh, m_spinMotionMinArea, m_spinMotionMaxArea,
+                         m_spinMotionMaxDist, m_spinMotionPermanence}) {
+        if (sb) {
+            connect(sb, QOverload<int>::of(&QSpinBox::valueChanged),
+                    this, &MainWindow::onMotionTrackConfigChanged);
+        }
+    }
 
     // Camera controls
     connect(m_chkAutoExposure, &QCheckBox::toggled, this, &MainWindow::onAutoExposureToggled);
@@ -1102,7 +1177,13 @@ void MainWindow::connectSignals()
     connect(m_sliderWbGreen, &QSlider::valueChanged, m_spinWbGreen, &QSpinBox::setValue);
     connect(m_sliderWbBlue, &QSlider::valueChanged, m_spinWbBlue, &QSpinBox::setValue);
 
-    // Ruler
+    // Image Analysis (Color Picker & Ruler)
+    if (m_btnColorPickerToggle) {
+        connect(m_btnColorPickerToggle, &QPushButton::toggled, this, &MainWindow::onColorPickerToggled);
+    }
+    if (m_btnRulerToggle) {
+        connect(m_btnRulerToggle, &QPushButton::toggled, this, &MainWindow::onRulerToggled);
+    }
     connect(m_btnRulerCalibrate, &QPushButton::clicked, this, &MainWindow::calibrateRuler);
     connect(m_btnAutoRuler, &QPushButton::clicked, this, &MainWindow::autoCalibrateRuler);
     connect(m_spinRulerCalib, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
@@ -1319,6 +1400,160 @@ void MainWindow::onReconnectCameraClicked()
     }
     syncCameraConnectionFromUi();
     onStartClicked();
+}
+
+void MainWindow::createTrackingTab(int insertIndex)
+{
+    if (!m_leftTabs) {
+        return;
+    }
+
+    auto *scroll = new QScrollArea(m_leftTabs);
+    scroll->setObjectName(QStringLiteral("trackingPage"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto *contents = new QWidget(scroll);
+    auto *layout = new QVBoxLayout(contents);
+    layout->setContentsMargins(6, 6, 6, 6);
+
+    // ---- YOLO Inference Group ----
+    auto *yoloGroup = new QGroupBox(QStringLiteral("YOLO Inference"), contents);
+    auto *yoloForm = new QFormLayout(yoloGroup);
+
+    m_chkYoloInference = new QCheckBox(QStringLiteral("Enable YOLO Inference"), yoloGroup);
+    m_chkYoloInference->setObjectName(QStringLiteral("m_chkYoloInference"));
+    m_chkYoloInference->setToolTip(QStringLiteral("Toggle real-time YOLO/TensorRT tardigrade detection."));
+    yoloForm->addRow(m_chkYoloInference);
+
+    m_spinYoloConf = new QDoubleSpinBox(yoloGroup);
+    m_spinYoloConf->setObjectName(QStringLiteral("m_spinYoloConf"));
+    m_spinYoloConf->setRange(0.05, 0.99);
+    m_spinYoloConf->setDecimals(2);
+    m_spinYoloConf->setSingleStep(0.05);
+    m_spinYoloConf->setValue(0.50);
+    yoloForm->addRow(QStringLiteral("Confidence:"), m_spinYoloConf);
+
+    m_sliderYoloConf = new QSlider(Qt::Horizontal, yoloGroup);
+    m_sliderYoloConf->setObjectName(QStringLiteral("m_sliderYoloConf"));
+    m_sliderYoloConf->setRange(5, 99);
+    m_sliderYoloConf->setValue(50);
+    yoloForm->addRow(m_sliderYoloConf);
+
+    m_lblYoloStatus = new QLabel(yoloGroup);
+    m_lblYoloStatus->setObjectName(QStringLiteral("m_lblYoloStatus"));
+    m_lblYoloStatus->setWordWrap(true);
+#if MICROSCOPE_ENABLE_YOLO
+    m_lblYoloStatus->setText(QStringLiteral("Status: Stopped"));
+#else
+    m_chkYoloInference->setEnabled(false);
+    m_spinYoloConf->setEnabled(false);
+    m_sliderYoloConf->setEnabled(false);
+    m_lblYoloStatus->setText(QStringLiteral("Status: Unavailable (built without YOLO/TensorRT)"));
+#endif
+    yoloForm->addRow(m_lblYoloStatus);
+    layout->addWidget(yoloGroup);
+
+    // ---- Moving Object Tracking (Basic CV + Approximate Object Permanence) ----
+    auto *motionGroup = new QGroupBox(QStringLiteral("Track Moving Objects (CV)"), contents);
+    auto *motionLayout = new QVBoxLayout(motionGroup);
+
+    m_chkMotionTrack = new QCheckBox(QStringLiteral("Track Moving Objects"), motionGroup);
+    m_chkMotionTrack->setObjectName(QStringLiteral("m_chkMotionTrack"));
+    m_chkMotionTrack->setToolTip(
+        QStringLiteral("Detect moving foreground blobs with background subtraction and track them\n"
+                       "with constant-velocity prediction and approximate object permanence."));
+    motionLayout->addWidget(m_chkMotionTrack);
+
+    m_chkMotionTrails = new QCheckBox(QStringLiteral("Show Movement Trails"), motionGroup);
+    m_chkMotionTrails->setObjectName(QStringLiteral("m_chkMotionTrails"));
+    m_chkMotionTrails->setChecked(true);
+    motionLayout->addWidget(m_chkMotionTrails);
+
+    m_btnMotionReset = new QPushButton(QStringLiteral("Reset Background / Clear Tracks"), motionGroup);
+    m_btnMotionReset->setObjectName(QStringLiteral("m_btnMotionReset"));
+    motionLayout->addWidget(m_btnMotionReset);
+
+    auto *motionForm = new QFormLayout;
+    const MotionTrackerConfig defaults;
+
+    m_spinMotionThresh = new QSpinBox(motionGroup);
+    m_spinMotionThresh->setObjectName(QStringLiteral("m_spinMotionThresh"));
+    m_spinMotionThresh->setRange(4, 80);
+    m_spinMotionThresh->setValue(defaults.diffThreshold);
+    m_spinMotionThresh->setToolTip(QStringLiteral("Luminance difference threshold (lower = more sensitive)."));
+    motionForm->addRow(QStringLiteral("Diff Threshold:"), m_spinMotionThresh);
+
+    m_spinMotionMinArea = new QSpinBox(motionGroup);
+    m_spinMotionMinArea->setObjectName(QStringLiteral("m_spinMotionMinArea"));
+    m_spinMotionMinArea->setRange(20, 20000);
+    m_spinMotionMinArea->setSingleStep(25);
+    m_spinMotionMinArea->setSuffix(QStringLiteral(" px²"));
+    m_spinMotionMinArea->setValue(defaults.minAreaPx);
+    motionForm->addRow(QStringLiteral("Min Area:"), m_spinMotionMinArea);
+
+    m_spinMotionMaxArea = new QSpinBox(motionGroup);
+    m_spinMotionMaxArea->setObjectName(QStringLiteral("m_spinMotionMaxArea"));
+    m_spinMotionMaxArea->setRange(500, 500000);
+    m_spinMotionMaxArea->setSingleStep(1000);
+    m_spinMotionMaxArea->setSuffix(QStringLiteral(" px²"));
+    m_spinMotionMaxArea->setValue(defaults.maxAreaPx);
+    motionForm->addRow(QStringLiteral("Max Area:"), m_spinMotionMaxArea);
+
+    m_spinMotionMaxDist = new QSpinBox(motionGroup);
+    m_spinMotionMaxDist->setObjectName(QStringLiteral("m_spinMotionMaxDist"));
+    m_spinMotionMaxDist->setRange(10, 300);
+    m_spinMotionMaxDist->setSingleStep(5);
+    m_spinMotionMaxDist->setSuffix(QStringLiteral(" px"));
+    m_spinMotionMaxDist->setValue(static_cast<int>(defaults.maxMatchDistPx));
+    motionForm->addRow(QStringLiteral("Match Radius:"), m_spinMotionMaxDist);
+
+    m_spinMotionPermanence = new QSpinBox(motionGroup);
+    m_spinMotionPermanence->setObjectName(QStringLiteral("m_spinMotionPermanence"));
+    m_spinMotionPermanence->setRange(0, 300);
+    m_spinMotionPermanence->setSingleStep(5);
+    m_spinMotionPermanence->setSuffix(QStringLiteral(" frames"));
+    m_spinMotionPermanence->setValue(defaults.maxMissedFrames);
+    m_spinMotionPermanence->setToolTip(
+        QStringLiteral("Object permanence window: how many frames an occluded or paused\n"
+                       "object is predicted and retained before expiring."));
+    motionForm->addRow(QStringLiteral("Permanence:"), m_spinMotionPermanence);
+    motionLayout->addLayout(motionForm);
+
+    m_lblMotionStatus = new QLabel(QStringLiteral("Status: Stopped"), motionGroup);
+    m_lblMotionStatus->setObjectName(QStringLiteral("m_lblMotionStatus"));
+    m_lblMotionStatus->setWordWrap(true);
+    motionLayout->addWidget(m_lblMotionStatus);
+
+    auto *followRow = new QHBoxLayout;
+    m_lblFollowStatus = new QLabel(QStringLiteral("Follow: Off (click an object below)"), motionGroup);
+    m_lblFollowStatus->setObjectName(QStringLiteral("m_lblFollowStatus"));
+    m_lblFollowStatus->setWordWrap(true);
+    m_btnStopFollow = new QPushButton(QStringLiteral("Stop Follow"), motionGroup);
+    m_btnStopFollow->setObjectName(QStringLiteral("m_btnStopFollow"));
+    m_btnStopFollow->setEnabled(false);
+    followRow->addWidget(m_lblFollowStatus, 1);
+    followRow->addWidget(m_btnStopFollow);
+    motionLayout->addLayout(followRow);
+
+    m_motionTracksList = new QListWidget(motionGroup);
+    m_motionTracksList->setObjectName(QStringLiteral("m_motionTracksList"));
+    m_motionTracksList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_motionTracksList->setToolTip(
+        QStringLiteral("Click a tracked object to move the stage and keep it centered in the frame.\n"
+                       "Click again or press Esc to stop following."));
+    m_motionTracksList->setMaximumHeight(170);
+    motionLayout->addWidget(m_motionTracksList);
+
+    layout->addWidget(motionGroup);
+    layout->addStretch();
+
+    scroll->setWidget(contents);
+    if (insertIndex >= 0 && insertIndex <= m_leftTabs->count()) {
+        m_leftTabs->insertTab(insertIndex, scroll, QStringLiteral("Tracking"));
+    } else {
+        m_leftTabs->addTab(scroll, QStringLiteral("Tracking"));
+    }
 }
 
 void MainWindow::createPythonConsole()
@@ -2038,6 +2273,11 @@ void MainWindow::clearKeyboardJog()
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Escape) {
+        if (m_followedTrackId > 0) {
+            stopFollowingTrack(QStringLiteral("Stage follow cancelled (Esc)."));
+            event->accept();
+            return;
+        }
         if (m_cameraPanning) {
             cancelCameraPan();
             event->accept();
@@ -2076,6 +2316,10 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
     if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) &&
         !isTextInputFocused() && m_centerTabs && m_centerTabs->currentWidget() == m_mosaicTabContainer &&
         m_mosaicPanel && m_mosaicPanel->displayWidget()) {
+        if (m_mosaicPanel->displayWidget()->deleteActiveWaypoint()) {
+            event->accept();
+            return;
+        }
         if (m_mosaicPanel->displayWidget()->removeActiveSelection()) {
             log("Removed active scan region.");
             event->accept();
@@ -2188,6 +2432,94 @@ void MainWindow::refreshVideoLabel()
         painter.end();
     }
 #endif
+
+    // Draw CV moving-object tracks (with approximate object permanence styling)
+    if (m_motionTrackActive) {
+        QPainter painter(&display);
+        painter.setRenderHint(QPainter::Antialiasing);
+
+        // When stage-following an object, show the centering deadband target at frame center
+        constexpr double kFollowDeadbandPx = 45.0;
+        const QPointF frameCenter(display.width() / 2.0, display.height() / 2.0);
+        if (m_followedTrackId > 0) {
+            painter.setPen(QPen(QColor(0, 229, 255, 130), 1.5, Qt::DashLine));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawEllipse(frameCenter, kFollowDeadbandPx, kFollowDeadbandPx);
+            painter.drawLine(QPointF(frameCenter.x() - 10.0, frameCenter.y()),
+                             QPointF(frameCenter.x() + 10.0, frameCenter.y()));
+            painter.drawLine(QPointF(frameCenter.x(), frameCenter.y() - 10.0),
+                             QPointF(frameCenter.x(), frameCenter.y() + 10.0));
+        }
+
+        QFont font = painter.font();
+        font.setPointSize(9);
+        font.setBold(true);
+        painter.setFont(font);
+
+        for (const TrackedObject &tr : m_latestMotionTracks) {
+            const bool isFollowed = (tr.id == m_followedTrackId);
+            QColor col = isFollowed ? QColor(0, 229, 255) : tr.color;
+            if (tr.occluded) {
+                col.setAlpha(155);
+            }
+
+            // Movement trail
+            if (m_motionShowTrails && tr.trail.size() >= 2) {
+                QColor trailCol = col;
+                trailCol.setAlpha(tr.occluded ? 100 : 175);
+                painter.setPen(QPen(trailCol, isFollowed ? 2.2 : 1.8));
+                for (size_t i = 1; i < tr.trail.size(); ++i) {
+                    painter.drawLine(tr.trail[i - 1], tr.trail[i]);
+                }
+            }
+
+            // Tether line from followed object to frame center when outside deadband
+            if (isFollowed) {
+                const double err = std::hypot(tr.position.x() - frameCenter.x(),
+                                              tr.position.y() - frameCenter.y());
+                if (err > kFollowDeadbandPx) {
+                    painter.setPen(QPen(QColor(0, 229, 255, 150), 1.5, Qt::DotLine));
+                    painter.drawLine(tr.position, frameCenter);
+                }
+            }
+
+            // Bounding box: solid when actively detected, dashed when held by permanence
+            painter.setPen(QPen(col, isFollowed ? 3.0 : 2.0, tr.occluded ? Qt::DashLine : Qt::SolidLine));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(tr.bbox);
+
+            // Centroid dot + velocity vector
+            painter.setBrush(col);
+            painter.drawEllipse(tr.position, isFollowed ? 4.0 : 3.0, isFollowed ? 4.0 : 3.0);
+            const double speed = std::hypot(tr.velocity.x(), tr.velocity.y());
+            if (speed > 1.0) {
+                const QPointF tip(tr.position.x() + tr.velocity.x() * 4.0,
+                                  tr.position.y() + tr.velocity.y() * 4.0);
+                painter.setPen(QPen(col, 1.6));
+                painter.drawLine(tr.position, tip);
+            }
+
+            // Track ID pill
+            QString label = isFollowed
+                ? QString("#%1 [FOLLOW]").arg(tr.id)
+                : QString("#%1").arg(tr.id);
+            if (tr.occluded) {
+                label += QString(" (est %1)").arg(tr.missedFrames);
+            }
+            const QRect textRect = painter.fontMetrics().boundingRect(label);
+            const double lx = std::clamp(tr.bbox.left(), 2.0,
+                                         std::max(2.0, display.width() - textRect.width() - 8.0));
+            const double ly = (tr.bbox.top() - textRect.height() - 6.0 >= 2.0)
+                ? (tr.bbox.top() - textRect.height() - 6.0)
+                : (tr.bbox.bottom() + 2.0);
+            QColor bgCol = col;
+            bgCol.setAlpha(tr.occluded ? 150 : 220);
+            painter.fillRect(QRectF(lx, ly, textRect.width() + 8.0, textRect.height() + 4.0), bgCol);
+            painter.setPen(QColor(0, 0, 0));
+            painter.drawText(QPointF(lx + 4.0, ly + textRect.height() + 1.0), label);
+        }
+        painter.end();
+    }
 
     // Draw active or recent camera drag-to-pan vector overlay
     const bool showActivePan = m_cameraPanning &&
@@ -2577,6 +2909,8 @@ void MainWindow::onStartClicked()
             m_actionStopCamera->setEnabled(true);
             m_actionRecord->setEnabled(true);
             m_actionSnapshot->setEnabled(true);
+            if (m_btnRecord) m_btnRecord->setEnabled(true);
+            if (m_btnSnapshot) m_btnSnapshot->setEnabled(true);
             m_controlsGroup->setEnabled(true);
             m_triggerGroup->setEnabled(true);
             m_strobeGroup->setEnabled(true);
@@ -2613,6 +2947,8 @@ void MainWindow::onStopClicked()
     m_actionStopCamera->setEnabled(false);
     m_actionRecord->setEnabled(false);
     m_actionSnapshot->setEnabled(false);
+    if (m_btnRecord) m_btnRecord->setEnabled(false);
+    if (m_btnSnapshot) m_btnSnapshot->setEnabled(false);
     m_controlsGroup->setEnabled(false);
     m_triggerGroup->setEnabled(false);
     m_triggerParamsGroup->setEnabled(false);
@@ -2645,6 +2981,7 @@ void MainWindow::onRecordClicked()
             log("Recording stopped.");
         }
         m_actionRecord->setText("Record");
+        if (m_btnRecord) m_btnRecord->setText("Record");
     }
 }
 
@@ -2794,8 +3131,8 @@ std::string MainWindow::mcpSetAutoExposureJson(bool enabled)
 std::string MainWindow::mcpSetYoloJson(bool enabled)
 {
 #if MICROSCOPE_ENABLE_YOLO
-    if (m_actionYoloInference)
-        m_actionYoloInference->setChecked(enabled);
+    if (m_chkYoloInference)
+        m_chkYoloInference->setChecked(enabled);
     else
         onYoloToggled(enabled);
     return mcpJsonResult(m_yoloInferenceActive == enabled,
@@ -3063,6 +3400,7 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
             QString filename = QString("recording_%1.mkv").arg(QDateTime::currentSecsSinceEpoch());
             if (m_camera->startRemoteRecording(image.width(), image.height(), recordFps, filename)) {
                 m_actionRecord->setText("Stop Recording");
+                if (m_btnRecord) m_btnRecord->setText("Stop Recording");
                 log(QString("Remote server recording started: %1").arg(filename));
             } else {
                 log("Failed to start remote server recording.");
@@ -3074,6 +3412,7 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
                 QString("recording_%1.mkv").arg(QDateTime::currentSecsSinceEpoch()));
             m_videoThread->startRecording(image.width(), image.height(), recordFps, filename);
             m_actionRecord->setText("Stop Recording");
+            if (m_btnRecord) m_btnRecord->setText("Stop Recording");
             log(QString("Recording started: %1").arg(QFileInfo(filename).fileName()));
         }
     }
@@ -3084,6 +3423,49 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
     updateHistogram(image);
     if (m_hasHistogramPointer)
         updateHistogramPointer(m_histogramPointer);
+
+    if (m_motionTrackActive) {
+        bool stageMoved = false;
+        QPointF stageImageShiftPx(0.0, 0.0);
+        if (m_cncState == QLatin1String("Jog") ||
+            m_cncState == QLatin1String("Run") ||
+            m_cncState == QLatin1String("Home")) {
+            stageMoved = true;
+        }
+        if (m_hasCncPosition && m_motionHasPrevStage) {
+            const double stageDxMm = m_currentCncXMm - m_motionPrevStageXMm;
+            const double stageDyMm = m_currentCncYMm - m_motionPrevStageYMm;
+            if (std::hypot(stageDxMm, stageDyMm) > 0.002) {
+                stageMoved = true;
+                const double scaleX = scanScaleXPxPerMm();
+                const double scaleY = scanScaleYPxPerMm();
+                if (scaleX > 0.0 && scaleY > 0.0) {
+                    const double stageDu = stageDxMm * scaleX;
+                    const double stageDv = stageDyMm * scaleY;
+                    const int rot = ((m_scanCameraRotationDeg % 360) + 360) % 360;
+                    if (rot == 90) {
+                        stageImageShiftPx = QPointF(-stageDv, stageDu);
+                    } else if (rot == 180) {
+                        stageImageShiftPx = QPointF(stageDu, stageDv);
+                    } else if (rot == 270) {
+                        stageImageShiftPx = QPointF(stageDv, -stageDu);
+                    } else {
+                        stageImageShiftPx = QPointF(-stageDu, -stageDv);
+                    }
+                }
+            }
+        }
+        if (m_hasCncPosition) {
+            m_motionPrevStageXMm = m_currentCncXMm;
+            m_motionPrevStageYMm = m_currentCncYMm;
+            m_motionHasPrevStage = true;
+        }
+        m_latestMotionTracks = m_motionTracker.processFrame(image, stageMoved, stageImageShiftPx);
+        if (m_followedTrackId > 0) {
+            updateStageFollowForTracks(image);
+        }
+        updateMotionTrackingUi(false);
+    }
 
     if (m_videoPipLabel && !m_currentPixmap.isNull()) {
         m_videoPipLabel->setPixmap(m_currentPixmap.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
@@ -3809,12 +4191,20 @@ void MainWindow::onStrobeWidthChanged(int value) { m_camera->setStrobePulseWidth
 void MainWindow::onRulerToggled(bool checked)
 {
     m_rulerActive = checked;
-    const int rulerIdx = m_leftTabs ? m_leftTabs->indexOf(ui->rulerPage) : -1;
+    if (m_btnRulerToggle && m_btnRulerToggle->isChecked() != checked) {
+        QSignalBlocker b(m_btnRulerToggle);
+        m_btnRulerToggle->setChecked(checked);
+    }
+    if (m_actionRuler && m_actionRuler->isChecked() != checked) {
+        QSignalBlocker b(m_actionRuler);
+        m_actionRuler->setChecked(checked);
+    }
+    const int imageAnalysisIdx = m_leftTabs ? m_leftTabs->indexOf(ui->imageAnalysisPage) : -1;
     if (checked) {
         cancelCameraPan();
-        if (m_leftTabs && rulerIdx >= 0) {
-            m_leftTabs->setTabVisible(rulerIdx, true);
-            m_leftTabs->setCurrentIndex(rulerIdx);
+        if (m_leftTabs && imageAnalysisIdx >= 0) {
+            m_leftTabs->setTabVisible(imageAnalysisIdx, true);
+            m_leftTabs->setCurrentIndex(imageAnalysisIdx);
         }
         if (m_colorPickerActive)
             m_actionColorPicker->setChecked(false);
@@ -4021,14 +4411,20 @@ void MainWindow::updateHistogramPointer(const QPointF &pos)
 void MainWindow::onColorPickerToggled(bool checked)
 {
     m_colorPickerActive = checked;
-    const int colorIdx = m_leftTabs ? m_leftTabs->indexOf(m_tabColorPicker) : -1;
-    if (m_leftTabs && colorIdx >= 0) {
-        m_leftTabs->setTabVisible(colorIdx, checked);
+    if (m_btnColorPickerToggle && m_btnColorPickerToggle->isChecked() != checked) {
+        QSignalBlocker b(m_btnColorPickerToggle);
+        m_btnColorPickerToggle->setChecked(checked);
     }
+    if (m_actionColorPicker && m_actionColorPicker->isChecked() != checked) {
+        QSignalBlocker b(m_actionColorPicker);
+        m_actionColorPicker->setChecked(checked);
+    }
+    const int imageAnalysisIdx = m_leftTabs ? m_leftTabs->indexOf(ui->imageAnalysisPage) : -1;
     if (checked) {
         cancelCameraPan();
-        if (m_leftTabs && colorIdx >= 0) {
-            m_leftTabs->setCurrentIndex(colorIdx);
+        if (m_leftTabs && imageAnalysisIdx >= 0) {
+            m_leftTabs->setTabVisible(imageAnalysisIdx, true);
+            m_leftTabs->setCurrentIndex(imageAnalysisIdx);
         }
         if (m_rulerActive)
             m_actionRuler->setChecked(false);
@@ -4048,25 +4444,47 @@ void MainWindow::onYoloToggled(bool checked)
             if (!m_yoloWorker->isRunning()) {
                 log("YOLO inference could not start. Check model path and TensorRT runtime.");
                 m_yoloInferenceActive = false;
-                if (m_actionYoloInference) {
-                    m_actionYoloInference->setChecked(false);
+                if (m_chkYoloInference) {
+                    QSignalBlocker b(m_chkYoloInference);
+                    m_chkYoloInference->setChecked(false);
+                }
+                if (m_lblYoloStatus) {
+                    m_lblYoloStatus->setText(QStringLiteral("Status: Failed to start"));
                 }
                 return;
             }
+        }
+        if (m_lblYoloStatus) {
+            m_lblYoloStatus->setText(QStringLiteral("Status: Active (0 detections)"));
         }
         log("YOLO inference started");
     } else {
         log("YOLO inference stopped");
         m_latestDetections.clear();
+        if (m_lblYoloStatus) {
+            m_lblYoloStatus->setText(QStringLiteral("Status: Stopped"));
+        }
         refreshVideoLabel();
+    }
+}
+
+void MainWindow::onYoloConfChanged(double value)
+{
+    m_yoloConfThreshold = static_cast<float>(std::clamp(value, 0.05, 0.99));
+    if (m_sliderYoloConf) {
+        QSignalBlocker b(m_sliderYoloConf);
+        m_sliderYoloConf->setValue(static_cast<int>(std::lround(m_yoloConfThreshold * 100.0f)));
     }
 }
 
 void MainWindow::onDetectionsReady(const std::vector<Detection> &detections)
 {
     m_latestDetections = detections;
+    if (m_lblYoloStatus && m_yoloInferenceActive) {
+        m_lblYoloStatus->setText(QString("Status: Active (%1 detections)").arg(detections.size()));
+    }
     // Only refresh if video tab is visible to avoid unnecessary repaints
-    if (m_centerTabs->currentWidget() == m_videoLabel) {
+    if (m_yoloInferenceActive && m_centerTabs->currentWidget() == m_videoLabel) {
         refreshVideoLabel();
     }
 }
@@ -4075,11 +4493,336 @@ void MainWindow::onYoloError(const QString &message)
 {
     log(QString("YOLO Error: %1").arg(message));
     m_yoloInferenceActive = false;
-    if (m_actionYoloInference) {
-        m_actionYoloInference->setChecked(false);
+    if (m_chkYoloInference) {
+        QSignalBlocker b(m_chkYoloInference);
+        m_chkYoloInference->setChecked(false);
+    }
+    if (m_lblYoloStatus) {
+        m_lblYoloStatus->setText(QString("Status: Error (%1)").arg(message));
     }
 }
 #endif
+
+// ---------- Moving Object Tracking (CV) ----------
+
+void MainWindow::onMotionTrackToggled(bool checked)
+{
+    m_motionTrackActive = checked;
+    m_motionHasPrevStage = false;
+    stopFollowingTrack();
+    if (checked) {
+        onMotionTrackConfigChanged();
+        m_motionTracker.reset();
+        m_latestMotionTracks.clear();
+        log("Moving object tracking started.");
+    } else {
+        m_motionTracker.reset();
+        m_latestMotionTracks.clear();
+        log("Moving object tracking stopped.");
+    }
+    updateMotionTrackingUi(true);
+    refreshVideoLabel();
+}
+
+void MainWindow::onMotionTrackConfigChanged()
+{
+    MotionTrackerConfig cfg = m_motionTracker.config();
+    if (m_spinMotionThresh) cfg.diffThreshold = m_spinMotionThresh->value();
+    if (m_spinMotionMinArea) cfg.minAreaPx = m_spinMotionMinArea->value();
+    if (m_spinMotionMaxArea) {
+        cfg.maxAreaPx = std::max(cfg.minAreaPx, m_spinMotionMaxArea->value());
+    }
+    if (m_spinMotionMaxDist) cfg.maxMatchDistPx = static_cast<double>(m_spinMotionMaxDist->value());
+    if (m_spinMotionPermanence) cfg.maxMissedFrames = m_spinMotionPermanence->value();
+    m_motionTracker.setConfig(cfg);
+}
+
+void MainWindow::onMotionTrackResetClicked()
+{
+    stopFollowingTrack();
+    m_motionTracker.reset();
+    m_latestMotionTracks.clear();
+    m_motionHasPrevStage = false;
+    updateMotionTrackingUi(true);
+    refreshVideoLabel();
+    log("Moving object tracker background and tracks reset.");
+}
+
+void MainWindow::onMotionTrackItemClicked(QListWidgetItem *item)
+{
+    if (!item) {
+        return;
+    }
+    const int clickedId = item->data(Qt::UserRole).toInt();
+    if (clickedId <= 0) {
+        return;
+    }
+
+    if (m_followedTrackId == clickedId) {
+        stopFollowingTrack(QString("Stage follow stopped for #%1.").arg(clickedId));
+        return;
+    }
+
+    m_followedTrackId = clickedId;
+    m_followCooldownUntilSec = 0.0;
+    m_followWarned = false;
+    if (m_btnStopFollow) {
+        m_btnStopFollow->setEnabled(true);
+    }
+    if (m_lblFollowStatus) {
+        m_lblFollowStatus->setText(QString("Follow: #%1 (centering)").arg(clickedId));
+    }
+    log(QString("Stage follow enabled for tracked object #%1.").arg(clickedId));
+    if (!m_currentImage.isNull()) {
+        updateStageFollowForTracks(m_currentImage);
+    }
+    updateMotionTrackingUi(true);
+    refreshVideoLabel();
+}
+
+void MainWindow::stopFollowingTrack(const QString &reason)
+{
+    const bool wasFollowing = (m_followedTrackId > 0);
+    m_followedTrackId = -1;
+    m_followCooldownUntilSec = 0.0;
+    m_followWarned = false;
+    if (m_btnStopFollow) {
+        m_btnStopFollow->setEnabled(false);
+    }
+    if (m_lblFollowStatus) {
+        m_lblFollowStatus->setText(QStringLiteral("Follow: Off (click an object below)"));
+    }
+    if (m_motionTracksList) {
+        m_motionTracksList->clearSelection();
+    }
+    if (wasFollowing && !reason.isEmpty()) {
+        log(reason);
+    }
+    if (wasFollowing) {
+        updateMotionTrackingUi(true);
+        refreshVideoLabel();
+    }
+}
+
+void MainWindow::updateStageFollowForTracks(const QImage &image)
+{
+    if (m_followedTrackId <= 0 || image.isNull() || !m_cncControlPanel) {
+        return;
+    }
+
+    // Never fight manual user input or active automated stage operations.
+    if (m_isScanning || m_cncControlPanel->isAutofocusActive() ||
+        m_cameraPanning || !m_heldJogKeys.isEmpty()) {
+        stopFollowingTrack(QStringLiteral("Stage follow stopped: manual or scan motion active."));
+        return;
+    }
+
+    const TrackedObject *target = nullptr;
+    for (const TrackedObject &tr : m_latestMotionTracks) {
+        if (tr.id == m_followedTrackId) {
+            target = &tr;
+            break;
+        }
+    }
+    if (!target) {
+        stopFollowingTrack(QString("Stage follow stopped: object #%1 expired.").arg(m_followedTrackId));
+        return;
+    }
+
+    const double scaleX = scanScaleXPxPerMm();
+    const double scaleY = scanScaleYPxPerMm();
+    if (scaleX <= 0.0 || scaleY <= 0.0) {
+        if (!m_followWarned) {
+            m_followWarned = true;
+            const QString msg = QStringLiteral("Stage Follow requires ruler calibration first.");
+            log(msg);
+            statusBar()->showMessage(msg, 4000);
+            if (m_lblFollowStatus) {
+                m_lblFollowStatus->setText(QStringLiteral("Follow: Needs calibration"));
+            }
+        }
+        return;
+    }
+
+    if (!m_cncControlPanel->isStageConnected() || !m_cncControlPanel->hasControllerStatus()) {
+        if (!m_followWarned) {
+            m_followWarned = true;
+            const QString msg = QStringLiteral("Stage Follow: CNC stage is not connected.");
+            log(msg);
+            statusBar()->showMessage(msg, 4000);
+            if (m_lblFollowStatus) {
+                m_lblFollowStatus->setText(QStringLiteral("Follow: Stage disconnected"));
+            }
+        }
+        return;
+    }
+
+    // Hold patiently while occluded (object permanence) rather than chasing blind predictions.
+    if (target->occluded) {
+        if (m_lblFollowStatus) {
+            m_lblFollowStatus->setText(
+                QString("Follow: #%1 occluded (est %2)").arg(target->id).arg(target->missedFrames));
+        }
+        return;
+    }
+
+    const double now = nowSec();
+    const bool stageBusy = (m_cncState == QLatin1String("Jog") ||
+                            m_cncState == QLatin1String("Run") ||
+                            m_cncState == QLatin1String("Home"));
+    if (stageBusy) {
+        // Keep a brief settle window after the stage finishes moving.
+        m_followCooldownUntilSec = std::max(m_followCooldownUntilSec, now + 0.30);
+        return;
+    }
+    if (now < m_followCooldownUntilSec) {
+        return;
+    }
+
+    constexpr double kDeadbandPx = 45.0;
+    const double du = target->position.x() - (image.width() / 2.0);
+    const double dv = target->position.y() - (image.height() / 2.0);
+    const double errPx = std::hypot(du, dv);
+    if (errPx < kDeadbandPx) {
+        if (m_lblFollowStatus) {
+            m_lblFollowStatus->setText(
+                QString("Follow: #%1 centered (%2 px)").arg(target->id).arg(errPx, 0, 'f', 0));
+        }
+        return;
+    }
+
+    double stageDu = du;
+    double stageDv = dv;
+    const int rot = ((m_scanCameraRotationDeg % 360) + 360) % 360;
+    if (rot == 90) {
+        stageDu = -dv;
+        stageDv = du;
+    } else if (rot == 180) {
+        stageDu = -du;
+        stageDv = -dv;
+    } else if (rot == 270) {
+        stageDu = dv;
+        stageDv = -du;
+    }
+
+    double dxMm = stageDu / scaleX;
+    double dyMm = stageDv / scaleY;
+
+    constexpr double kSoftLimitMarginMm = 0.5;
+    const double stageW = m_stageSettings.value("stage_width_mm").toDouble();
+    const double stageH = m_stageSettings.value("stage_height_mm").toDouble();
+    if (m_hasCncPosition && stageW > 2.0 * kSoftLimitMarginMm &&
+        m_currentCncXMm >= -1.0 && m_currentCncXMm <= stageW + 1.0) {
+        const double clampedX = std::clamp(m_currentCncXMm + dxMm,
+                                           kSoftLimitMarginMm, stageW - kSoftLimitMarginMm);
+        dxMm = clampedX - m_currentCncXMm;
+    }
+    if (m_hasCncPosition && stageH > 2.0 * kSoftLimitMarginMm &&
+        m_currentCncYMm >= -1.0 && m_currentCncYMm <= stageH + 1.0) {
+        const double clampedY = std::clamp(m_currentCncYMm + dyMm,
+                                           kSoftLimitMarginMm, stageH - kSoftLimitMarginMm);
+        dyMm = clampedY - m_currentCncYMm;
+    }
+
+    const double distMm = std::hypot(dxMm, dyMm);
+    if (distMm < 0.005) {
+        return;
+    }
+
+    const int feedrate = m_cncControlPanel->feedrate();
+    m_cncControlPanel->sendRelativeXyJog(dxMm, dyMm, feedrate);
+
+    const double travelSec = (feedrate > 0) ? (60.0 * distMm / feedrate) : 0.4;
+    m_followCooldownUntilSec = now + std::clamp(travelSec + 0.35, 0.35, 3.0);
+
+    if (m_lblFollowStatus) {
+        m_lblFollowStatus->setText(
+            QString("Follow: #%1 -> dX %2, dY %3 mm")
+                .arg(target->id)
+                .arg(dxMm, 0, 'f', 3)
+                .arg(dyMm, 0, 'f', 3));
+    }
+}
+
+void MainWindow::updateMotionTrackingUi(bool force)
+{
+    if (!m_lblMotionStatus || !m_motionTracksList) {
+        return;
+    }
+    if (!m_motionTrackActive) {
+        m_lblMotionStatus->setText(QStringLiteral("Status: Stopped"));
+        m_motionTracksList->clear();
+        return;
+    }
+
+    const double now = nowSec();
+    if (!force && (now - m_lastMotionUiUpdateTime) < 0.2) {
+        return;
+    }
+    m_lastMotionUiUpdateTime = now;
+
+    const int vis = m_motionTracker.visibleCount();
+    const int occ = m_motionTracker.occludedCount();
+    m_lblMotionStatus->setText(
+        QString("Active: %1 visible, %2 held (permanence)").arg(vis).arg(occ));
+
+    // Update rows in-place by track ID so clicking an item in the list is never disrupted.
+    QSet<int> activeIds;
+    activeIds.reserve(static_cast<int>(m_latestMotionTracks.size()));
+    for (const TrackedObject &tr : m_latestMotionTracks) {
+        activeIds.insert(tr.id);
+    }
+
+    for (int i = m_motionTracksList->count() - 1; i >= 0; --i) {
+        QListWidgetItem *it = m_motionTracksList->item(i);
+        if (!it || !activeIds.contains(it->data(Qt::UserRole).toInt())) {
+            delete m_motionTracksList->takeItem(i);
+        }
+    }
+
+    for (int row = 0; row < static_cast<int>(m_latestMotionTracks.size()); ++row) {
+        const TrackedObject &tr = m_latestMotionTracks[row];
+        const double speed = std::hypot(tr.velocity.x(), tr.velocity.y());
+        const bool isFollowed = (tr.id == m_followedTrackId);
+        const QString state = tr.occluded
+            ? QString("EST(%1)").arg(tr.missedFrames)
+            : (tr.templateLocked
+                   ? QString("LOCK %1%").arg(static_cast<int>(std::lround(tr.matchScore * 100.0)))
+                   : QStringLiteral("TRACK"));
+        const QString text = QString("%1#%2 [%3] (%4, %5) px | %6 px/f | %7 px²")
+                                 .arg(isFollowed ? QStringLiteral("[FOLLOW] ") : QString())
+                                 .arg(tr.id)
+                                 .arg(state)
+                                 .arg(tr.position.x(), 0, 'f', 0)
+                                 .arg(tr.position.y(), 0, 'f', 0)
+                                 .arg(speed, 0, 'f', 1)
+                                 .arg(tr.areaPx, 0, 'f', 0);
+
+        QListWidgetItem *item = nullptr;
+        for (int i = 0; i < m_motionTracksList->count(); ++i) {
+            QListWidgetItem *cand = m_motionTracksList->item(i);
+            if (cand && cand->data(Qt::UserRole).toInt() == tr.id) {
+                item = cand;
+                break;
+            }
+        }
+        if (!item) {
+            item = new QListWidgetItem(text);
+            item->setData(Qt::UserRole, tr.id);
+            m_motionTracksList->insertItem(row, item);
+        } else {
+            item->setText(text);
+        }
+
+        QFont f = item->font();
+        f.setBold(isFollowed);
+        item->setFont(f);
+        item->setForeground(isFollowed ? QBrush(QColor(0, 170, 210)) : QBrush());
+        if (isFollowed) {
+            m_motionTracksList->setCurrentItem(item);
+        }
+    }
+}
 
 void MainWindow::updateColorPicker(const QPointF &pos)
 {
@@ -4133,13 +4876,27 @@ void MainWindow::initMosaicPanel(bool forceRecreate)
                 if (areas.isEmpty())
                     log("Scan areas cleared.");
             });
+    connect(m_mosaicPanel, &MosaicPanel::waypointMoved, this,
+            [this](const QString &waypointId, double xMm, double yMm) {
+                if (!m_waypointPanel)
+                    return;
+                QString movedName;
+                if (m_waypointPanel->moveWaypointXY(waypointId, xMm, yMm, &movedName)) {
+                    const QString msg = QString("Moved waypoint '%1' to X=%2, Y=%3 mm.")
+                                            .arg(movedName)
+                                            .arg(xMm, 0, 'f', 3)
+                                            .arg(yMm, 0, 'f', 3);
+                    log(msg);
+                    statusBar()->showMessage(msg, 3000);
+                }
+            });
     connect(m_mosaicPanel, &MosaicPanel::waypointDeleteRequested, this,
             [this](const QString &waypointId) {
                 if (!m_waypointPanel)
                     return;
                 QString removedName;
                 if (m_waypointPanel->removeWaypointByIdOrName(waypointId, &removedName)) {
-                    const QString msg = QString("Waypoint deleted (Ctrl+Click): '%1'").arg(removedName);
+                    const QString msg = QString("Waypoint deleted: '%1'").arg(removedName);
                     log(msg);
                     statusBar()->showMessage(msg, 3000);
                 }
@@ -4451,21 +5208,37 @@ void MainWindow::onGotoWaypointRequested(const QString &id, const QString &name,
 
 void MainWindow::syncWaypointsToMosaic()
 {
-    if (!m_mosaicPanel || !m_waypointPanel)
+    if (!m_waypointPanel)
         return;
 
-    QVector<StageWaypoint> markers;
     const auto &waypoints = m_waypointPanel->waypoints();
-    markers.reserve(waypoints.size());
-    for (const Waypoint &wp : waypoints) {
-        StageWaypoint sw;
-        sw.id = wp.id;
-        sw.name = wp.name;
-        sw.xMm = wp.xMm;
-        sw.yMm = wp.yMm;
-        markers.append(sw);
+    if (m_mosaicPanel) {
+        QVector<StageWaypoint> markers;
+        markers.reserve(waypoints.size());
+        for (const Waypoint &wp : waypoints) {
+            StageWaypoint sw;
+            sw.id = wp.id;
+            sw.name = wp.name;
+            sw.xMm = wp.xMm;
+            sw.yMm = wp.yMm;
+            markers.append(sw);
+        }
+        m_mosaicPanel->setStageWaypoints(markers);
     }
-    m_mosaicPanel->setStageWaypoints(markers);
+
+    if (m_scanPanel) {
+        QVector<ScanWaypointOption> scanOpts;
+        scanOpts.reserve(waypoints.size());
+        for (const Waypoint &wp : waypoints) {
+            ScanWaypointOption opt;
+            opt.id = wp.id;
+            opt.name = wp.name;
+            opt.xMm = wp.xMm;
+            opt.yMm = wp.yMm;
+            scanOpts.append(opt);
+        }
+        m_scanPanel->setWaypoints(scanOpts);
+    }
 }
 
 void MainWindow::onMosaicScanRequested(double xMin, double yMin, double xMax, double yMax)
@@ -4528,7 +5301,7 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
 
     m_cncControlPanel->setStatusPollIntervalMs(25);
     m_cncControlPanel->sendCommand("G90");
-    m_cncControlPanel->sendCommand(QString("F%1").arg(m_scanFeedrate));
+    m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
     if (!setupNextScanRegion()) {
         m_isScanning = false;
         m_cncControlPanel->setStatusPollIntervalMs(100);
@@ -4545,7 +5318,7 @@ void MainWindow::scanNextRow()
     // Now scan along Y for each X-column
     if (m_scanCurrentCol < m_scanTotalCols) {
         m_scanCaptureSegmentNumber = m_scanCurrentCol + 1;
-        const int travelFeedrate = m_cncControlPanel->feedrate();
+        const int travelFeedrate = std::max(1, m_cncControlPanel->feedrate());
         double xTarget = m_scanCurrentX;
         double startY = m_scanYMin + (m_scanFovYMm / 2.0);
         double endY = m_scanYMax - (m_scanFovYMm / 2.0);
@@ -4553,25 +5326,32 @@ void MainWindow::scanNextRow()
         double colStartY = reverseCol ? endY : startY;
         double colEndY = reverseCol ? startY : endY;
 
-        if (m_scanIsFirstStrip || !m_scanSerpentine || m_scanHomeX || m_scanHomeY) {
-            m_cncControlPanel->sendCommand(QString("G1 X%1 Y%2").arg(xTarget, 0, 'f', 3).arg(colStartY, 0, 'f', 3));
-            m_scanIsFirstStrip = false;
-        } else {
-            m_cncControlPanel->sendCommand(QString("G1 X%1").arg(xTarget, 0, 'f', 3));
-        }
-
-        if (m_scanHomeY)
-            m_cncControlPanel->sendCommand("$HY");
-        if (m_scanHomeX)
-            m_cncControlPanel->sendCommand("$HX");
-
         if (m_scanHomeX || m_scanHomeY) {
+            if (m_scanHomeY)
+                m_cncControlPanel->sendCommand("$HY");
+            if (m_scanHomeX)
+                m_cncControlPanel->sendCommand("$HX");
+
             m_cncControlPanel->sendCommand(
                 QString("G1 X%1 Y%2 F%3")
                     .arg(xTarget, 0, 'f', 3)
                     .arg(colStartY, 0, 'f', 3)
                     .arg(travelFeedrate));
+            m_scanIsFirstStrip = false;
+        } else if (m_scanIsFirstStrip || !m_scanSerpentine) {
+            m_cncControlPanel->sendCommand(
+                QString("G1 X%1 Y%2 F%3")
+                    .arg(xTarget, 0, 'f', 3)
+                    .arg(colStartY, 0, 'f', 3)
+                    .arg(travelFeedrate));
+            m_scanIsFirstStrip = false;
+        } else {
+            m_cncControlPanel->sendCommand(
+                QString("G1 X%1 F%2")
+                    .arg(xTarget, 0, 'f', 3)
+                    .arg(travelFeedrate));
         }
+
         m_cncControlPanel->sendCommand("G4 P0");
         m_cncControlPanel->sendCommand("__SCAN_ROW_START__");
         m_cncControlPanel->sendCommand(
@@ -4645,6 +5425,7 @@ void MainWindow::onScanFinished()
     m_scanRegionIndex = 0;
     if (m_cncControlPanel) {
         m_cncControlPanel->setStatusPollIntervalMs(100);
+        m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
         // The stage is free again now that the last region is done.
         m_cncControlPanel->setAutofocusAllowed(true);
     }

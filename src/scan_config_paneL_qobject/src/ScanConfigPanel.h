@@ -2,12 +2,23 @@
 #define SCANCONFIGPANEL_H
 
 #include <QWidget>
+#include <QComboBox>
 #include <QPushButton>
 #include <QLabel>
 #include <QProgressBar>
 #include <QCheckBox>
 #include <QRadioButton>
 #include <QSpinBox>
+#include <QRectF>
+#include <QString>
+#include <QVector>
+
+struct ScanWaypointOption {
+    QString id;
+    QString name;
+    double xMm = 0.0;
+    double yMm = 0.0;
+};
 
 class ScanConfigPanel : public QWidget
 {
@@ -16,6 +27,7 @@ public:
     explicit ScanConfigPanel(QWidget *parent = nullptr);
 
     void updateScanAreas(const QVector<QRectF> &areas);
+    void setWaypoints(const QVector<ScanWaypointOption> &waypoints);
     void scanFinished(bool success);
     // Mirrors the widget state of a locally started scan (used by MCP starts).
     void scanStarted();
@@ -35,12 +47,23 @@ signals:
     void startScanSignal(const QVector<QRectF> &areas, bool homeX, bool homeY,
                          bool serpentine, int feedrate);
     void cancelScanSignal();
+    void scanAreaFromWaypointsRequested(const QRectF &areaMm, bool append);
 
 private slots:
     void onStartClicked();
+    void onSetAreaFromWaypointsClicked();
+    void onAddAreaFromWaypointsClicked();
+    void updateWaypointRectControls();
 
 private:
+    bool selectedWaypointRect(QRectF *rectOut, QString *reasonOut = nullptr) const;
+
     QLabel *m_scanAreaLabel = nullptr;
+    QComboBox *m_comboWaypoint1 = nullptr;
+    QComboBox *m_comboWaypoint2 = nullptr;
+    QPushButton *m_btnSetWaypointArea = nullptr;
+    QPushButton *m_btnAddWaypointArea = nullptr;
+    QLabel *m_lblWaypointRectInfo = nullptr;
     QRadioButton *m_radioSerpentine = nullptr;
     QRadioButton *m_radioLeftRight = nullptr;
     QCheckBox *m_homeXCheckbox = nullptr;
@@ -52,6 +75,8 @@ private:
     QPushButton *m_cancelButton = nullptr;
 
     QVector<QRectF> m_scanAreas;
+    QVector<ScanWaypointOption> m_waypoints;
+    bool m_isScanningUi = false;
 };
 
 #endif // SCANCONFIGPANEL_H

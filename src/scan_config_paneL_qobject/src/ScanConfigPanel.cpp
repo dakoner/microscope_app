@@ -1,18 +1,59 @@
 #include "ScanConfigPanel.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QFormLayout>
+#include <QGroupBox>
 #include <QButtonGroup>
+#include <QSignalBlocker>
+#include <algorithm>
+#include <cmath>
 
 ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     : QWidget(parent)
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(4);
+    layout->setSpacing(6);
 
-    m_scanAreaLabel = new QLabel("Scan Area: (Shift+drag on mosaic to select; drag/edges to edit)");
+    m_scanAreaLabel = new QLabel("Scan Area: (Shift+drag on mosaic or pick two waypoints below)");
     m_scanAreaLabel->setWordWrap(true);
     layout->addWidget(m_scanAreaLabel);
+
+    // Define scan rectangle from two saved waypoints
+    auto *wpRectGroup = new QGroupBox("Area from Two Waypoints", this);
+    auto *wpRectLayout = new QVBoxLayout(wpRectGroup);
+    wpRectLayout->setContentsMargins(6, 6, 6, 6);
+    wpRectLayout->setSpacing(4);
+
+    auto *wpForm = new QFormLayout;
+    wpForm->setContentsMargins(0, 0, 0, 0);
+    wpForm->setSpacing(4);
+    m_comboWaypoint1 = new QComboBox(wpRectGroup);
+    m_comboWaypoint1->setObjectName(QStringLiteral("m_comboScanWaypoint1"));
+    m_comboWaypoint2 = new QComboBox(wpRectGroup);
+    m_comboWaypoint2->setObjectName(QStringLiteral("m_comboScanWaypoint2"));
+    wpForm->addRow("Corner 1:", m_comboWaypoint1);
+    wpForm->addRow("Corner 2:", m_comboWaypoint2);
+    wpRectLayout->addLayout(wpForm);
+
+    m_lblWaypointRectInfo = new QLabel("Save at least 2 waypoints to define a scan rectangle.", wpRectGroup);
+    m_lblWaypointRectInfo->setWordWrap(true);
+    m_lblWaypointRectInfo->setStyleSheet(QStringLiteral("color: #888; font-size: 11px;"));
+    wpRectLayout->addWidget(m_lblWaypointRectInfo);
+
+    auto *wpBtnRow = new QHBoxLayout;
+    wpBtnRow->setSpacing(4);
+    m_btnSetWaypointArea = new QPushButton("Set Scan Area", wpRectGroup);
+    m_btnSetWaypointArea->setObjectName(QStringLiteral("m_btnSetScanAreaFromWaypoints"));
+    m_btnSetWaypointArea->setToolTip("Replace the scan area with the rectangle spanning Corner 1 and Corner 2.");
+    m_btnAddWaypointArea = new QPushButton("Add Area", wpRectGroup);
+    m_btnAddWaypointArea->setObjectName(QStringLiteral("m_btnAddScanAreaFromWaypoints"));
+    m_btnAddWaypointArea->setToolTip("Append the rectangle spanning Corner 1 and Corner 2 as an additional scan region.");
+    wpBtnRow->addWidget(m_btnSetWaypointArea, 1);
+    wpBtnRow->addWidget(m_btnAddWaypointArea);
+    wpRectLayout->addLayout(wpBtnRow);
+
+    layout->addWidget(wpRectGroup);
 
     // Scan style
     auto *styleLayout = new QHBoxLayout;
@@ -62,15 +103,25 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     m_cancelButton->setEnabled(false);
     m_startButton->setEnabled(false);
 
+    connect(m_comboWaypoint1, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ScanConfigPanel::updateWaypointRectControls);
+    connect(m_comboWaypoint2, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &ScanConfigPanel::updateWaypointRectControls);
+    connect(m_btnSetWaypointArea, &QPushButton::clicked,
+            this, &ScanConfigPanel::onSetAreaFromWaypointsClicked);
+    connect(m_btnAddWaypointArea, &QPushButton::clicked,
+            this, &ScanConfigPanel::onAddAreaFromWaypointsClicked);
     connect(m_startButton, &QPushButton::clicked, this, &ScanConfigPanel::onStartClicked);
     connect(m_cancelButton, &QPushButton::clicked, this, &ScanConfigPanel::cancelScanSignal);
+
+    updateWaypointRectControls();
 }
 
 void ScanConfigPanel::updateScanAreas(const QVector<QRectF> &areas)
 {
     m_scanAreas = areas;
     if (areas.isEmpty()) {
-        m_scanAreaLabel->setText("Scan Area: (Shift+drag on mosaic to select; drag/edges to edit)");
+        m_scanAreaLabel->setText("Scan Area: (Shift+drag on mosaic or pick two waypoints below)");
     } else if (areas.size() == 1) {
         const QRectF &r = areas.first();
         m_scanAreaLabel->setText(
@@ -84,12 +135,146 @@ void ScanConfigPanel::updateScanAreas(const QVector<QRectF> &areas)
     } else {
         m_scanAreaLabel->setText(QString("Scan Area: %1 areas selected").arg(areas.size()));
     }
-    m_startButton->setEnabled(!areas.isEmpty());
-    scanFinished(false);
+    m_startButton->setEnabled(!areas.isEmpty() && !m_isScanningUi);
+    if (!m_isScanningUi) {
+        scanFinished(false);
+    }
+}
+
+void ScanConfigPanel::setWaypoints(const QVector<ScanWaypointOption> &waypoints)
+{
+    const QString prevId1 = m_comboWaypoint1 ? m_comboWaypoint1->currentData().toString() : QString();
+    const QString prevId2 = m_comboWaypoint2 ? m_comboWaypoint2->currentData().toString() : QString();
+    m_waypoints = waypoints;
+
+    if (!m_comboWaypoint1 || !m_comboWaypoint2) {
+        return;
+    }
+
+    QSignalBlocker b1(m_comboWaypoint1);
+    QSignalBlocker b2(m_comboWaypoint2);
+    m_comboWaypoint1->clear();
+    m_comboWaypoint2->clear();
+
+    for (const auto &wp : m_waypoints) {
+        const QString label = QString("%1 (%2, %3 mm)")
+                                  .arg(wp.name)
+                                  .arg(wp.xMm, 0, 'f', 2)
+                                  .arg(wp.yMm, 0, 'f', 2);
+        m_comboWaypoint1->addItem(label, wp.id);
+        m_comboWaypoint2->addItem(label, wp.id);
+    }
+
+    auto findIdx = [this](const QString &id) -> int {
+        if (id.isEmpty()) return -1;
+        for (int i = 0; i < m_waypoints.size(); ++i) {
+            if (m_waypoints.at(i).id == id) return i;
+        }
+        return -1;
+    };
+
+    int idx1 = findIdx(prevId1);
+    int idx2 = findIdx(prevId2);
+    if (m_waypoints.size() >= 2) {
+        if (idx1 < 0 && idx2 < 0) {
+            // Default to the two most recently added waypoints for quick Bookmark -> Bookmark -> Set flow.
+            idx1 = m_waypoints.size() - 2;
+            idx2 = m_waypoints.size() - 1;
+        } else if (idx1 < 0) {
+            idx1 = (idx2 == 0) ? 1 : 0;
+        } else if (idx2 < 0 || idx2 == idx1) {
+            idx2 = (idx1 == m_waypoints.size() - 1) ? (m_waypoints.size() - 2) : (m_waypoints.size() - 1);
+        }
+        m_comboWaypoint1->setCurrentIndex(idx1);
+        m_comboWaypoint2->setCurrentIndex(idx2);
+    } else if (m_waypoints.size() == 1) {
+        m_comboWaypoint1->setCurrentIndex(0);
+        m_comboWaypoint2->setCurrentIndex(0);
+    }
+
+    updateWaypointRectControls();
+}
+
+bool ScanConfigPanel::selectedWaypointRect(QRectF *rectOut, QString *reasonOut) const
+{
+    if (m_waypoints.size() < 2) {
+        if (reasonOut) *reasonOut = QStringLiteral("Save at least 2 waypoints to define a scan rectangle.");
+        return false;
+    }
+    const int idx1 = m_comboWaypoint1 ? m_comboWaypoint1->currentIndex() : -1;
+    const int idx2 = m_comboWaypoint2 ? m_comboWaypoint2->currentIndex() : -1;
+    if (idx1 < 0 || idx1 >= m_waypoints.size() || idx2 < 0 || idx2 >= m_waypoints.size()) {
+        if (reasonOut) *reasonOut = QStringLiteral("Select two waypoints.");
+        return false;
+    }
+    if (idx1 == idx2) {
+        if (reasonOut) *reasonOut = QStringLiteral("Select two different waypoints.");
+        return false;
+    }
+
+    const auto &w1 = m_waypoints.at(idx1);
+    const auto &w2 = m_waypoints.at(idx2);
+    const double xMin = std::min(w1.xMm, w2.xMm);
+    const double xMax = std::max(w1.xMm, w2.xMm);
+    const double yMin = std::min(w1.yMm, w2.yMm);
+    const double yMax = std::max(w1.yMm, w2.yMm);
+    const double w = xMax - xMin;
+    const double h = yMax - yMin;
+    if (w < 1e-3 || h < 1e-3) {
+        if (reasonOut) *reasonOut = QStringLiteral("Selected waypoints share an X or Y coordinate (zero-area rectangle).");
+        return false;
+    }
+    if (rectOut) {
+        *rectOut = QRectF(xMin, yMin, w, h);
+    }
+    return true;
+}
+
+void ScanConfigPanel::updateWaypointRectControls()
+{
+    QRectF rect;
+    QString reason;
+    const bool valid = selectedWaypointRect(&rect, &reason);
+    const bool enableCombos = !m_isScanningUi && !m_waypoints.isEmpty();
+    if (m_comboWaypoint1) m_comboWaypoint1->setEnabled(enableCombos);
+    if (m_comboWaypoint2) m_comboWaypoint2->setEnabled(enableCombos);
+    if (m_btnSetWaypointArea) m_btnSetWaypointArea->setEnabled(!m_isScanningUi && valid);
+    if (m_btnAddWaypointArea) m_btnAddWaypointArea->setEnabled(!m_isScanningUi && valid);
+    if (m_lblWaypointRectInfo) {
+        if (valid) {
+            m_lblWaypointRectInfo->setText(
+                QString("Rectangle: X %1-%2, Y %3-%4 mm (%5 x %6 mm)")
+                    .arg(rect.left(), 0, 'f', 2)
+                    .arg(rect.right(), 0, 'f', 2)
+                    .arg(rect.top(), 0, 'f', 2)
+                    .arg(rect.bottom(), 0, 'f', 2)
+                    .arg(rect.width(), 0, 'f', 2)
+                    .arg(rect.height(), 0, 'f', 2));
+        } else {
+            m_lblWaypointRectInfo->setText(reason);
+        }
+    }
+}
+
+void ScanConfigPanel::onSetAreaFromWaypointsClicked()
+{
+    QRectF rect;
+    if (selectedWaypointRect(&rect)) {
+        emit scanAreaFromWaypointsRequested(rect, false);
+    }
+}
+
+void ScanConfigPanel::onAddAreaFromWaypointsClicked()
+{
+    QRectF rect;
+    if (selectedWaypointRect(&rect)) {
+        emit scanAreaFromWaypointsRequested(rect, true);
+    }
 }
 
 void ScanConfigPanel::scanStarted()
 {
+    m_isScanningUi = true;
     m_startButton->setEnabled(false);
     m_homeXCheckbox->setEnabled(false);
     m_homeYCheckbox->setEnabled(false);
@@ -97,6 +282,7 @@ void ScanConfigPanel::scanStarted()
     m_radioSerpentine->setEnabled(false);
     m_scanFeedrateInput->setEnabled(false);
     m_cancelButton->setEnabled(true);
+    updateWaypointRectControls();
     updateStatus("Scan started...");
 }
 
@@ -113,6 +299,7 @@ void ScanConfigPanel::onStartClicked()
 
 void ScanConfigPanel::scanFinished(bool /* success */)
 {
+    m_isScanningUi = false;
     m_startButton->setEnabled(!m_scanAreas.isEmpty());
     m_cancelButton->setEnabled(false);
     m_homeXCheckbox->setEnabled(true);
@@ -120,6 +307,7 @@ void ScanConfigPanel::scanFinished(bool /* success */)
     m_radioLeftRight->setEnabled(true);
     m_radioSerpentine->setEnabled(true);
     m_scanFeedrateInput->setEnabled(true);
+    updateWaypointRectControls();
 }
 
 void ScanConfigPanel::updateStatus(const QString &status)

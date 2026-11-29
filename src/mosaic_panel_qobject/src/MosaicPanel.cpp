@@ -62,6 +62,8 @@ MosaicPanel::MosaicPanel(double stageWidthMm, double stageHeightMm,
     connect(m_displayWidget, &MosaicWidget::clicked, this, &MosaicPanel::onMosaicClicked);
     connect(m_displayWidget, &MosaicWidget::selectionsChanged, this, &MosaicPanel::onSelectionsChanged);
     connect(m_displayWidget, &MosaicWidget::mouseMoved, this, &MosaicPanel::onMosaicMouseMoved);
+    connect(m_displayWidget, &MosaicWidget::waypointMoved,
+            this, &MosaicPanel::onWaypointMoved);
     connect(m_displayWidget, &MosaicWidget::waypointDeleteRequested,
             this, &MosaicPanel::waypointDeleteRequested);
 }
@@ -306,4 +308,15 @@ void MosaicPanel::onMosaicMouseMoved(double imgX, double imgY)
         }
         emit cursorMoved(imgX, imgY, mmX, mmY, inBounds);
     }
+}
+
+void MosaicPanel::onWaypointMoved(const QString &waypointId, double imgX, double imgY)
+{
+    if (m_calibrationPxPerMm <= 0.0 || waypointId.isEmpty()) {
+        return;
+    }
+    const double scale = m_calibrationPxPerMm * SCALE_FACTOR;
+    double mmX = std::clamp(imgX / scale, 0.0, m_stageWidthMm);
+    double mmY = std::clamp(imgY / scale, 0.0, m_stageHeightMm);
+    emit waypointMoved(waypointId, mmX, mmY);
 }

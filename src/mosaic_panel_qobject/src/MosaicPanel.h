@@ -44,6 +44,7 @@ signals:
     void requestMove(double x, double y);
     void requestScan(double xMin, double yMin, double xMax, double yMax);
     void selectionsChanged(const QVector<QRectF> &mmRects);
+    void waypointMoved(const QString &waypointId, double xMm, double yMm);
     void waypointDeleteRequested(const QString &waypointId);
     void cursorMoved(double imgX, double imgY, double mmX, double mmY, bool inBounds);
 
@@ -51,6 +52,7 @@ private slots:
     void onMosaicClicked(double imgX, double imgY);
     void onSelectionsChanged(const QVector<QRectF> &qrectfList);
     void onMosaicMouseMoved(double imgX, double imgY);
+    void onWaypointMoved(const QString &waypointId, double imgX, double imgY);
 
 private:
     void blendIntoTile(QImage &tile, QImage &coverage, int destX, int destY,

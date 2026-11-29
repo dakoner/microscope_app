@@ -3,6 +3,7 @@
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QWheelEvent>
+#include <QMenu>
 #include <algorithm>
 #include <cmath>
 
@@ -77,6 +78,20 @@ void MosaicWidget::setOverlayCircles(const QVector<QPair<QPointF, double>> &circ
 void MosaicWidget::setWaypoints(const QVector<MosaicWaypointMarker> &waypoints)
 {
     m_waypoints = waypoints;
+    m_isDraggingWaypoint = false;
+    m_dragWaypointIndex = -1;
+    if (!m_activeWaypointId.isEmpty()) {
+        bool found = false;
+        for (const auto &wp : m_waypoints) {
+            if (wp.id == m_activeWaypointId) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            m_activeWaypointId.clear();
+        }
+    }
     update();
 }
 
@@ -113,6 +128,20 @@ bool MosaicWidget::removeActiveSelection()
     m_isEditingRect = false;
     m_editHandle = RectHandle::None;
     emit selectionsChanged(m_selectedRects);
+    update();
+    return true;
+}
+
+bool MosaicWidget::deleteActiveWaypoint()
+{
+    if (m_activeWaypointId.isEmpty()) {
+        return false;
+    }
+    const QString idToDelete = m_activeWaypointId;
+    m_activeWaypointId.clear();
+    m_isDraggingWaypoint = false;
+    m_dragWaypointIndex = -1;
+    emit waypointDeleteRequested(idToDelete);
     update();
     return true;
 }
@@ -378,6 +407,12 @@ void MosaicWidget::keyPressEvent(QKeyEvent *event)
     } else if (event->key() == Qt::Key_PageDown) {
         doZoom(-1);
         event->accept();
+    } else if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
+        if (deleteActiveWaypoint()) {
+            event->accept();
+            return;
+        }
+        QWidget::keyPressEvent(event);
     } else {
         QWidget::keyPressEvent(event);
     }
@@ -514,28 +549,53 @@ void MosaicWidget::paintEvent(QPaintEvent *)
             const QFontMetrics fm(labelFont);
             const QRect paddedBounds = rect().adjusted(-60, -60, 60, 60);
 
-            for (const auto &wp : m_waypoints) {
+            const double pxPerMm = (m_stageWidthMm > 0 && m_calibrationPxPerMm > 0)
+                ? (double(m_totalWidth) / m_stageWidthMm)
+                : 0.0;
+
+            for (int i = 0; i < m_waypoints.size(); ++i) {
+                const auto &wp = m_waypoints.at(i);
                 const QPointF p = imageToWidgetCoords(wp.imagePos);
                 if (!paddedBounds.contains(p.toPoint()))
                     continue;
 
-                // Crosshair + cyan pin
-                painter.setPen(QPen(QColor(0, 229, 255, 220), 1.5));
+                const bool isActive = (!m_activeWaypointId.isEmpty() && wp.id == m_activeWaypointId);
+                const bool isDraggingThis = (m_isDraggingWaypoint && i == m_dragWaypointIndex);
+                const QColor pinColor = isActive ? QColor(255, 224, 102) : QColor(0, 229, 255);
+
+                // Crosshair + pin (highlighted when selected or dragging)
+                painter.setPen(QPen(QColor(pinColor.red(), pinColor.green(), pinColor.blue(), 220),
+                                    isActive ? 2.0 : 1.5));
                 painter.drawLine(QPointF(p.x() - 8, p.y()), QPointF(p.x() + 8, p.y()));
                 painter.drawLine(QPointF(p.x(), p.y() - 8), QPointF(p.x(), p.y() + 8));
 
-                painter.setPen(QPen(QColor(10, 25, 32), 1.5));
-                painter.setBrush(QColor(0, 229, 255));
-                painter.drawEllipse(p, 4.5, 4.5);
+                if (isActive) {
+                    painter.setPen(QPen(QColor(255, 224, 102, 220), 1.5));
+                    painter.setBrush(Qt::NoBrush);
+                    painter.drawEllipse(p, 8.5, 8.5);
+                }
 
-                if (!wp.name.isEmpty()) {
-                    const QString label = wp.name;
+                painter.setPen(QPen(QColor(10, 25, 32), 1.5));
+                painter.setBrush(pinColor);
+                painter.drawEllipse(p, isActive ? 5.0 : 4.5, isActive ? 5.0 : 4.5);
+
+                QString label = wp.name;
+                if (isDraggingThis && pxPerMm > 0.0) {
+                    const double mmX = wp.imagePos.x() / pxPerMm;
+                    const double mmY = wp.imagePos.y() / pxPerMm;
+                    label = QString("%1  (%2, %3 mm)")
+                                .arg(wp.name.isEmpty() ? QStringLiteral("Waypoint") : wp.name)
+                                .arg(mmX, 0, 'f', 2)
+                                .arg(mmY, 0, 'f', 2);
+                }
+                if (!label.isEmpty()) {
                     const int textW = fm.horizontalAdvance(label);
                     const int textH = fm.height();
                     const QRectF tagRect(p.x() + 9, p.y() - textH / 2.0 - 2.0,
                                          textW + 8, textH + 4);
-                    painter.setPen(QPen(QColor(0, 229, 255, 180), 1));
-                    painter.setBrush(QColor(15, 23, 30, 200));
+                    painter.setPen(QPen(QColor(pinColor.red(), pinColor.green(), pinColor.blue(), 210),
+                                        isActive ? 1.5 : 1.0));
+                    painter.setBrush(QColor(15, 23, 30, 215));
                     painter.drawRoundedRect(tagRect, 3, 3);
                     painter.setPen(Qt::white);
                     painter.drawText(tagRect, Qt::AlignCenter, label);
@@ -721,10 +781,10 @@ MosaicWidget::RectHit MosaicWidget::hitTestSelection(const QPointF &widgetPos) c
     return {};
 }
 
-QString MosaicWidget::hitTestWaypoint(const QPointF &widgetPos) const
+int MosaicWidget::hitTestWaypointIndex(const QPointF &widgetPos) const
 {
     if (m_waypoints.isEmpty() || m_totalWidth <= 0) {
-        return {};
+        return -1;
     }
 
     QFont labelFont = font();
@@ -737,7 +797,7 @@ QString MosaicWidget::hitTestWaypoint(const QPointF &widgetPos) const
         const auto &wp = m_waypoints.at(i);
         const QPointF p = imageToWidgetCoords(wp.imagePos);
         if (std::hypot(widgetPos.x() - p.x(), widgetPos.y() - p.y()) <= kPinRadius) {
-            return wp.id;
+            return i;
         }
         if (!wp.name.isEmpty()) {
             const int textW = fm.horizontalAdvance(wp.name);
@@ -745,11 +805,17 @@ QString MosaicWidget::hitTestWaypoint(const QPointF &widgetPos) const
             const QRectF tagRect(p.x() + 9, p.y() - textH / 2.0 - 2.0,
                                  textW + 8, textH + 4);
             if (tagRect.adjusted(-3, -3, 3, 3).contains(widgetPos)) {
-                return wp.id;
+                return i;
             }
         }
     }
-    return {};
+    return -1;
+}
+
+QString MosaicWidget::hitTestWaypoint(const QPointF &widgetPos) const
+{
+    const int idx = hitTestWaypointIndex(widgetPos);
+    return (idx >= 0 && idx < m_waypoints.size()) ? m_waypoints.at(idx).id : QString();
 }
 
 Qt::CursorShape MosaicWidget::cursorForHandle(RectHandle handle)
@@ -787,8 +853,22 @@ void MosaicWidget::mousePressEvent(QMouseEvent *event)
         m_selStartPos = event->position();
         m_selCurrentPos = event->position();
     } else if (event->button() == Qt::LeftButton) {
+        const int wpIdx = hitTestWaypointIndex(event->position());
+        if (wpIdx >= 0) {
+            m_isDraggingWaypoint = true;
+            m_dragWaypointIndex = wpIdx;
+            m_activeWaypointId = m_waypoints.at(wpIdx).id;
+            m_activeRectIndex = -1;
+            m_dragWaypointStartImgPos = widgetToImageCoords(event->position());
+            m_dragWaypointOrigImgPos = m_waypoints.at(wpIdx).imagePos;
+            setCursor(Qt::ClosedHandCursor);
+            update();
+            return;
+        }
+
         const RectHit hit = hitTestSelection(event->position());
         if (hit.index >= 0 && hit.handle != RectHandle::None) {
+            m_activeWaypointId.clear();
             m_activeRectIndex = hit.index;
             m_isEditingRect = true;
             m_editHandle = hit.handle;
@@ -797,10 +877,33 @@ void MosaicWidget::mousePressEvent(QMouseEvent *event)
             setCursor(cursorForHandle(hit.handle));
             update();
         } else {
+            if (!m_activeWaypointId.isEmpty()) {
+                m_activeWaypointId.clear();
+                update();
+            }
             m_isPanning = true;
             setCursor(Qt::ClosedHandCursor);
         }
     } else if (event->button() == Qt::RightButton) {
+        const int wpIdx = hitTestWaypointIndex(event->position());
+        if (wpIdx >= 0) {
+            const QString wpId = m_waypoints.at(wpIdx).id;
+            const QString wpName = m_waypoints.at(wpIdx).name;
+            m_activeWaypointId = wpId;
+            m_activeRectIndex = -1;
+            update();
+            QMenu menu(this);
+            QAction *delAct = menu.addAction(
+                QString("Delete Waypoint '%1'").arg(wpName.isEmpty() ? wpId : wpName));
+            if (menu.exec(event->globalPosition().toPoint()) == delAct) {
+                if (m_activeWaypointId == wpId) {
+                    m_activeWaypointId.clear();
+                }
+                emit waypointDeleteRequested(wpId);
+            }
+            return;
+        }
+
         const RectHit hit = hitTestSelection(event->position());
         if (hit.index >= 0) {
             // Right-clicking a specific region removes just that region.
@@ -828,7 +931,15 @@ void MosaicWidget::mouseMoveEvent(QMouseEvent *event)
     emit mouseMoved(imgCoords.x(), imgCoords.y());
 
     QPointF delta = event->position() - m_lastMousePos;
-    if (m_isEditingRect && m_activeRectIndex >= 0 && m_activeRectIndex < m_selectedRects.size()) {
+    if (m_isDraggingWaypoint && m_dragWaypointIndex >= 0 && m_dragWaypointIndex < m_waypoints.size()) {
+        const double maxW = static_cast<double>(m_totalWidth);
+        const double maxH = static_cast<double>(m_totalHeight);
+        const QPointF imgDelta = imgCoords - m_dragWaypointStartImgPos;
+        const double nx = std::clamp(m_dragWaypointOrigImgPos.x() + imgDelta.x(), 0.0, maxW);
+        const double ny = std::clamp(m_dragWaypointOrigImgPos.y() + imgDelta.y(), 0.0, maxH);
+        m_waypoints[m_dragWaypointIndex].imagePos = QPointF(nx, ny);
+        update();
+    } else if (m_isEditingRect && m_activeRectIndex >= 0 && m_activeRectIndex < m_selectedRects.size()) {
         const double maxW = static_cast<double>(m_totalWidth);
         const double maxH = static_cast<double>(m_totalHeight);
         // Minimum edited size (~0.05 mm or 4 mosaic px) so a region cannot collapse to empty.
@@ -880,11 +991,13 @@ void MosaicWidget::mouseMoveEvent(QMouseEvent *event)
         m_selCurrentPos = event->position();
         update();
     } else {
-        if ((event->modifiers() & Qt::ControlModifier) &&
-            !hitTestWaypoint(event->position()).isEmpty()) {
+        const bool overWaypoint = !hitTestWaypoint(event->position()).isEmpty();
+        if ((event->modifiers() & Qt::ControlModifier) && overWaypoint) {
             setCursor(Qt::PointingHandCursor);
         } else if (event->modifiers() & Qt::ShiftModifier) {
             setCursor(Qt::CrossCursor);
+        } else if (overWaypoint) {
+            setCursor(Qt::OpenHandCursor);
         } else {
             const RectHit hit = hitTestSelection(event->position());
             setCursor(cursorForHandle(hit.handle));
@@ -897,7 +1010,19 @@ void MosaicWidget::mouseReleaseEvent(QMouseEvent *event)
 {
     if (m_totalWidth == 0) return;
 
-    if (m_isEditingRect) {
+    if (m_isDraggingWaypoint) {
+        const int idx = m_dragWaypointIndex;
+        m_isDraggingWaypoint = false;
+        m_dragWaypointIndex = -1;
+        if (idx >= 0 && idx < m_waypoints.size()) {
+            const QPointF finalPos = m_waypoints.at(idx).imagePos;
+            const QString wpId = m_waypoints.at(idx).id;
+            if ((finalPos - m_dragWaypointOrigImgPos).manhattanLength() > 0.5) {
+                emit waypointMoved(wpId, finalPos.x(), finalPos.y());
+            }
+        }
+        update();
+    } else if (m_isEditingRect) {
         m_isEditingRect = false;
         m_editHandle = RectHandle::None;
         if (m_activeRectIndex >= 0 && m_activeRectIndex < m_selectedRects.size() &&
@@ -932,6 +1057,10 @@ void MosaicWidget::mouseReleaseEvent(QMouseEvent *event)
 
     m_isPanning = false;
     m_isSelecting = false;
-    const RectHit hit = hitTestSelection(event->position());
-    setCursor(cursorForHandle(hit.handle));
+    if (!hitTestWaypoint(event->position()).isEmpty()) {
+        setCursor(Qt::OpenHandCursor);
+    } else {
+        const RectHit hit = hitTestSelection(event->position());
+        setCursor(cursorForHandle(hit.handle));
+    }
 }
