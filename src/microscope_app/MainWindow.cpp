@@ -666,6 +666,18 @@ MainWindow::MainWindow(QWidget *parent)
     m_sliderGain = ui->m_sliderGain;
     m_spinAeTarget = ui->m_spinAeTarget;
     m_sliderAeTarget = ui->m_sliderAeTarget;
+    m_wbGroup = ui->m_wbGroup;
+    m_btnWbOnce = ui->m_btnWbOnce;
+    m_btnWbReset = ui->m_btnWbReset;
+    m_chkAutoWb = ui->m_chkAutoWb;
+    m_spinWbRed = ui->m_spinWbRed;
+    m_sliderWbRed = ui->m_sliderWbRed;
+    m_spinWbGreen = ui->m_spinWbGreen;
+    m_sliderWbGreen = ui->m_sliderWbGreen;
+    m_spinWbBlue = ui->m_spinWbBlue;
+    m_sliderWbBlue = ui->m_sliderWbBlue;
+    m_lblWbStatus = ui->m_lblWbStatus;
+    rebuildWhiteBalanceLuts();
     m_triggerGroup = ui->m_triggerGroup;
     m_rbContinuous = ui->m_rbContinuous;
     m_rbSoftware = ui->m_rbSoftware;
@@ -870,6 +882,27 @@ MainWindow::MainWindow(QWidget *parent)
             image = image.mirrored(false, true);
         }
 
+        if (!image.isNull()) {
+            m_lastRawFrame = image;
+            if (!m_usingHardwareWb) {
+                if (m_wbAuto) {
+                    const double now = nowSec();
+                    if (now - m_lastAutoWbTime >= 0.5) {
+                        m_lastAutoWbTime = now;
+                        int tr = 100, tg = 100, tb = 100;
+                        if (computeAutoWhiteBalanceGains(m_lastRawFrame, tr, tg, tb)) {
+                            m_wbRedGain = std::clamp(static_cast<int>(std::lround(0.35 * tr + 0.65 * m_wbRedGain)), 10, 400);
+                            m_wbGreenGain = std::clamp(static_cast<int>(std::lround(0.35 * tg + 0.65 * m_wbGreenGain)), 10, 400);
+                            m_wbBlueGain = std::clamp(static_cast<int>(std::lround(0.35 * tb + 0.65 * m_wbBlueGain)), 10, 400);
+                            rebuildWhiteBalanceLuts();
+                            syncWhiteBalanceUiFromState();
+                        }
+                    }
+                }
+                applySoftwareWhiteBalance(image);
+            }
+        }
+
         const double frameTimestampSec = resolveFrameTimestampSec(ts);
         ++m_framesReceivedCount;
         updateFrameStatsLabel();
@@ -1057,6 +1090,17 @@ void MainWindow::connectSignals()
     connect(m_comboStrobePolarity, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onStrobePolarityChanged);
     connect(m_spinStrobeDelay, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onStrobeDelayChanged);
     connect(m_spinStrobeWidth, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onStrobeWidthChanged);
+
+    // White balance
+    connect(m_chkAutoWb, &QCheckBox::toggled, this, &MainWindow::onAutoWbToggled);
+    connect(m_btnWbOnce, &QPushButton::clicked, this, &MainWindow::onWbOnceClicked);
+    connect(m_btnWbReset, &QPushButton::clicked, this, &MainWindow::onWbResetClicked);
+    connect(m_spinWbRed, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onWbGainSpinChanged);
+    connect(m_spinWbGreen, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onWbGainSpinChanged);
+    connect(m_spinWbBlue, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onWbGainSpinChanged);
+    connect(m_sliderWbRed, &QSlider::valueChanged, m_spinWbRed, &QSpinBox::setValue);
+    connect(m_sliderWbGreen, &QSlider::valueChanged, m_spinWbGreen, &QSpinBox::setValue);
+    connect(m_sliderWbBlue, &QSlider::valueChanged, m_spinWbBlue, &QSpinBox::setValue);
 
     // Ruler
     connect(m_btnRulerCalibrate, &QPushButton::clicked, this, &MainWindow::calibrateRuler);
@@ -3193,6 +3237,22 @@ void MainWindow::syncUi()
     m_sliderGain->blockSignals(true);
     m_sliderGain->setValue(curGain);
     m_sliderGain->blockSignals(false);
+
+    m_usingHardwareWb = m_camera->supportsHardwareWhiteBalance();
+    if (m_usingHardwareWb) {
+        if (!m_wbHasSavedSettings) {
+            m_wbAuto = m_camera->getAutoWhiteBalance();
+            int r = 100, g = 100, b = 100;
+            if (m_camera->getRgbGain(r, g, b)) {
+                m_wbRedGain = std::clamp(r, 0, 400);
+                m_wbGreenGain = std::clamp(g, 0, 400);
+                m_wbBlueGain = std::clamp(b, 0, 400);
+            }
+        }
+    }
+    rebuildWhiteBalanceLuts();
+    syncWhiteBalanceUiFromState();
+    updateWhiteBalanceStatusLabel();
 }
 
 void MainWindow::updateSliderFromTime(double current, double minVal, double maxVal)
@@ -3209,6 +3269,21 @@ void MainWindow::applyCameraSettings()
     m_camera->setAutoExposure(m_chkAutoExposure->isChecked());
     m_camera->setExposureTime(m_spinExposureTime->value());
     m_camera->setAnalogGain(m_spinGain->value());
+
+    m_usingHardwareWb = m_camera->supportsHardwareWhiteBalance();
+    if (m_usingHardwareWb && m_wbHasSavedSettings) {
+        if (m_wbAuto) {
+            if (!m_camera->setAutoWhiteBalance(true)) {
+                m_usingHardwareWb = false;
+            }
+        } else {
+            if (!m_camera->setRgbGain(m_wbRedGain, m_wbGreenGain, m_wbBlueGain)) {
+                m_usingHardwareWb = false;
+            }
+        }
+    }
+    rebuildWhiteBalanceLuts();
+    updateWhiteBalanceStatusLabel();
 }
 
 void MainWindow::pollCameraParams()
@@ -3262,6 +3337,368 @@ void MainWindow::pollCameraParams()
         m_sliderAeTarget->setValue(curAeTarget);
         m_sliderAeTarget->blockSignals(false);
     }
+
+    if (m_usingHardwareWb) {
+        const bool wbDragging =
+            (m_sliderWbRed && m_sliderWbRed->isSliderDown()) ||
+            (m_sliderWbGreen && m_sliderWbGreen->isSliderDown()) ||
+            (m_sliderWbBlue && m_sliderWbBlue->isSliderDown()) ||
+            (m_spinWbRed && m_spinWbRed->hasFocus()) ||
+            (m_spinWbGreen && m_spinWbGreen->hasFocus()) ||
+            (m_spinWbBlue && m_spinWbBlue->hasFocus());
+        if (!wbDragging) {
+            int r = m_wbRedGain, g = m_wbGreenGain, b = m_wbBlueGain;
+            if (m_camera->getRgbGain(r, g, b)) {
+                r = std::clamp(r, 0, 400);
+                g = std::clamp(g, 0, 400);
+                b = std::clamp(b, 0, 400);
+                if (r != m_wbRedGain || g != m_wbGreenGain || b != m_wbBlueGain) {
+                    m_wbRedGain = r;
+                    m_wbGreenGain = g;
+                    m_wbBlueGain = b;
+                    syncWhiteBalanceUiFromState();
+                }
+            }
+        }
+    }
+}
+
+void MainWindow::rebuildWhiteBalanceLuts()
+{
+    m_wbLutIdentity = (m_wbRedGain == 100 && m_wbGreenGain == 100 && m_wbBlueGain == 100);
+    for (int i = 0; i < 256; ++i) {
+        m_wbLutR[i] = static_cast<uchar>(std::clamp(static_cast<int>(std::lround(i * m_wbRedGain / 100.0)), 0, 255));
+        m_wbLutG[i] = static_cast<uchar>(std::clamp(static_cast<int>(std::lround(i * m_wbGreenGain / 100.0)), 0, 255));
+        m_wbLutB[i] = static_cast<uchar>(std::clamp(static_cast<int>(std::lround(i * m_wbBlueGain / 100.0)), 0, 255));
+    }
+}
+
+void MainWindow::syncWhiteBalanceUiFromState()
+{
+    if (m_chkAutoWb) {
+        QSignalBlocker b(m_chkAutoWb);
+        m_chkAutoWb->setChecked(m_wbAuto);
+    }
+    if (m_spinWbRed) {
+        QSignalBlocker b(m_spinWbRed);
+        m_spinWbRed->setValue(m_wbRedGain);
+    }
+    if (m_sliderWbRed) {
+        QSignalBlocker b(m_sliderWbRed);
+        m_sliderWbRed->setValue(m_wbRedGain);
+    }
+    if (m_spinWbGreen) {
+        QSignalBlocker b(m_spinWbGreen);
+        m_spinWbGreen->setValue(m_wbGreenGain);
+    }
+    if (m_sliderWbGreen) {
+        QSignalBlocker b(m_sliderWbGreen);
+        m_sliderWbGreen->setValue(m_wbGreenGain);
+    }
+    if (m_spinWbBlue) {
+        QSignalBlocker b(m_spinWbBlue);
+        m_spinWbBlue->setValue(m_wbBlueGain);
+    }
+    if (m_sliderWbBlue) {
+        QSignalBlocker b(m_sliderWbBlue);
+        m_sliderWbBlue->setValue(m_wbBlueGain);
+    }
+}
+
+void MainWindow::updateWhiteBalanceStatusLabel()
+{
+    if (!m_lblWbStatus) {
+        return;
+    }
+    m_lblWbStatus->setText(m_usingHardwareWb
+                               ? QStringLiteral("Mode: Hardware ISP")
+                               : QStringLiteral("Mode: Software LUT"));
+}
+
+void MainWindow::applySoftwareWhiteBalance(QImage &image) const
+{
+    if (image.isNull() || m_wbLutIdentity || m_usingHardwareWb) {
+        return;
+    }
+
+    const int w = image.width();
+    const int h = image.height();
+    const auto fmt = image.format();
+
+    if (fmt == QImage::Format_RGB888) {
+        for (int y = 0; y < h; ++y) {
+            uchar *row = image.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                row[0] = m_wbLutR[row[0]];
+                row[1] = m_wbLutG[row[1]];
+                row[2] = m_wbLutB[row[2]];
+                row += 3;
+            }
+        }
+    } else if (fmt == QImage::Format_BGR888) {
+        for (int y = 0; y < h; ++y) {
+            uchar *row = image.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                row[0] = m_wbLutB[row[0]];
+                row[1] = m_wbLutG[row[1]];
+                row[2] = m_wbLutR[row[2]];
+                row += 3;
+            }
+        }
+    } else if (fmt == QImage::Format_RGB32 || fmt == QImage::Format_ARGB32 || fmt == QImage::Format_ARGB32_Premultiplied) {
+        for (int y = 0; y < h; ++y) {
+            QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = row[x];
+                row[x] = qRgba(m_wbLutR[qRed(px)], m_wbLutG[qGreen(px)], m_wbLutB[qBlue(px)], qAlpha(px));
+            }
+        }
+    } else {
+        QImage rgb = image.convertToFormat(QImage::Format_RGB888);
+        applySoftwareWhiteBalance(rgb);
+        image = std::move(rgb);
+    }
+}
+
+bool MainWindow::computeAutoWhiteBalanceGains(const QImage &image, int &rOut, int &gOut, int &bOut) const
+{
+    if (image.isNull()) {
+        return false;
+    }
+
+    const QImage rgb = (image.format() == QImage::Format_RGB888)
+                           ? image
+                           : image.convertToFormat(QImage::Format_RGB888);
+    const int w = rgb.width();
+    const int h = rgb.height();
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+
+    // Subsample every 4th pixel for speed (<1 ms on 1280x1024).
+    const int stride = 4;
+    std::array<int, 256> lumHist{};
+    int nonClippedCount = 0;
+    double allSumR = 0.0, allSumG = 0.0, allSumB = 0.0;
+    int allCount = 0;
+
+    for (int y = 0; y < h; y += stride) {
+        const uchar *row = rgb.constScanLine(y);
+        for (int x = 0; x < w; x += stride) {
+            const int r = row[x * 3];
+            const int g = row[x * 3 + 1];
+            const int b = row[x * 3 + 2];
+            if (r > 5 || g > 5 || b > 5) {
+                allSumR += r;
+                allSumG += g;
+                allSumB += b;
+                ++allCount;
+            }
+            if (r < 252 && g < 252 && b < 252 && (r > 8 || g > 8 || b > 8)) {
+                const int lum = (r * 77 + g * 150 + b * 29) >> 8;
+                ++lumHist[lum];
+                ++nonClippedCount;
+            }
+        }
+    }
+
+    double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+    int count = 0;
+
+    // Target the brightfield illumination background (70th..98th percentile luminance)
+    // so stained or dark specimens in the center don't skew the white reference.
+    if (nonClippedCount >= 64) {
+        const int lowTarget = static_cast<int>(nonClippedCount * 0.70);
+        const int highTarget = static_cast<int>(nonClippedCount * 0.98);
+        int accum = 0;
+        int lumLo = 0;
+        int lumHi = 255;
+        bool foundLo = false;
+        for (int i = 0; i < 256; ++i) {
+            accum += lumHist[i];
+            if (!foundLo && accum >= lowTarget) {
+                lumLo = i;
+                foundLo = true;
+            }
+            if (accum >= highTarget) {
+                lumHi = i;
+                break;
+            }
+        }
+        if (lumHi < lumLo) {
+            lumHi = lumLo;
+        }
+
+        for (int y = 0; y < h; y += stride) {
+            const uchar *row = rgb.constScanLine(y);
+            for (int x = 0; x < w; x += stride) {
+                const int r = row[x * 3];
+                const int g = row[x * 3 + 1];
+                const int b = row[x * 3 + 2];
+                if (r < 252 && g < 252 && b < 252) {
+                    const int lum = (r * 77 + g * 150 + b * 29) >> 8;
+                    if (lum >= lumLo && lum <= lumHi) {
+                        sumR += r;
+                        sumG += g;
+                        sumB += b;
+                        ++count;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to full-frame Gray-World if almost everything is clipped or dark.
+    if (count < 32) {
+        if (allCount < 16) {
+            return false;
+        }
+        sumR = allSumR;
+        sumG = allSumG;
+        sumB = allSumB;
+        count = allCount;
+    }
+
+    const double meanR = std::max(1.0, sumR / count);
+    const double meanG = std::max(1.0, sumG / count);
+    const double meanB = std::max(1.0, sumB / count);
+    const double target = (meanR + meanG + meanB) / 3.0;
+
+    rOut = std::clamp(static_cast<int>(std::lround(100.0 * target / meanR)), 10, 400);
+    gOut = std::clamp(static_cast<int>(std::lround(100.0 * target / meanG)), 10, 400);
+    bOut = std::clamp(static_cast<int>(std::lround(100.0 * target / meanB)), 10, 400);
+    return true;
+}
+
+void MainWindow::refreshWhiteBalancePreview()
+{
+    if (m_usingHardwareWb || m_lastRawFrame.isNull()) {
+        return;
+    }
+    QImage balanced = m_lastRawFrame;
+    applySoftwareWhiteBalance(balanced);
+    m_currentImage = balanced;
+    m_currentPixmap = QPixmap::fromImage(m_currentImage);
+    refreshVideoLabel();
+    updateHistogram(m_currentImage);
+}
+
+void MainWindow::onAutoWbToggled(bool checked)
+{
+    m_wbAuto = checked;
+    m_wbHasSavedSettings = true;
+    m_lastAutoWbTime = 0.0;
+
+    if (m_usingHardwareWb && m_camera && m_camera->isOpen()) {
+        if (!m_camera->setAutoWhiteBalance(checked)) {
+            m_usingHardwareWb = false;
+            updateWhiteBalanceStatusLabel();
+        }
+    }
+
+    if (!m_usingHardwareWb && checked && !m_lastRawFrame.isNull()) {
+        int r = 100, g = 100, b = 100;
+        if (computeAutoWhiteBalanceGains(m_lastRawFrame, r, g, b)) {
+            m_wbRedGain = r;
+            m_wbGreenGain = g;
+            m_wbBlueGain = b;
+            rebuildWhiteBalanceLuts();
+            syncWhiteBalanceUiFromState();
+            refreshWhiteBalancePreview();
+        }
+    }
+
+    log(QString("Auto White Balance: %1 (%2)")
+            .arg(checked ? "ON" : "OFF")
+            .arg(m_usingHardwareWb ? "Hardware ISP" : "Software LUT"));
+}
+
+void MainWindow::onWbOnceClicked()
+{
+    m_wbAuto = false;
+    m_wbHasSavedSettings = true;
+
+    if (m_usingHardwareWb && m_camera && m_camera->isOpen()) {
+        if (m_camera->setOnceWhiteBalance()) {
+            syncWhiteBalanceUiFromState();
+            // CameraSetOnceWB takes effect on the next frame; read back gains shortly after.
+            QTimer::singleShot(250, this, [this]() {
+                if (!m_camera || !m_usingHardwareWb) return;
+                int r = 100, g = 100, b = 100;
+                if (m_camera->getRgbGain(r, g, b)) {
+                    m_wbRedGain = std::clamp(r, 0, 400);
+                    m_wbGreenGain = std::clamp(g, 0, 400);
+                    m_wbBlueGain = std::clamp(b, 0, 400);
+                    syncWhiteBalanceUiFromState();
+                    log(QString("One-Shot White Balance (Hardware ISP): R=%1% G=%2% B=%3%")
+                            .arg(m_wbRedGain).arg(m_wbGreenGain).arg(m_wbBlueGain));
+                }
+            });
+            return;
+        }
+        m_usingHardwareWb = false;
+        updateWhiteBalanceStatusLabel();
+    }
+
+    if (m_lastRawFrame.isNull()) {
+        log("Auto WB (Once): waiting for a camera frame.");
+        syncWhiteBalanceUiFromState();
+        return;
+    }
+
+    int r = 100, g = 100, b = 100;
+    if (computeAutoWhiteBalanceGains(m_lastRawFrame, r, g, b)) {
+        m_wbRedGain = r;
+        m_wbGreenGain = g;
+        m_wbBlueGain = b;
+        rebuildWhiteBalanceLuts();
+        syncWhiteBalanceUiFromState();
+        refreshWhiteBalancePreview();
+        log(QString("One-Shot White Balance (Software LUT): R=%1% G=%2% B=%3%")
+                .arg(m_wbRedGain).arg(m_wbGreenGain).arg(m_wbBlueGain));
+    } else {
+        log("Auto WB (Once): frame too dark to compute white balance.");
+        syncWhiteBalanceUiFromState();
+    }
+}
+
+void MainWindow::onWbResetClicked()
+{
+    m_wbAuto = false;
+    m_wbHasSavedSettings = true;
+    m_wbRedGain = 100;
+    m_wbGreenGain = 100;
+    m_wbBlueGain = 100;
+    rebuildWhiteBalanceLuts();
+    syncWhiteBalanceUiFromState();
+
+    if (m_usingHardwareWb && m_camera && m_camera->isOpen()) {
+        if (!m_camera->setRgbGain(100, 100, 100)) {
+            m_usingHardwareWb = false;
+            updateWhiteBalanceStatusLabel();
+        }
+    }
+    refreshWhiteBalancePreview();
+    log("White Balance reset to R=100% G=100% B=100%.");
+}
+
+void MainWindow::onWbGainSpinChanged()
+{
+    m_wbAuto = false;
+    m_wbHasSavedSettings = true;
+    m_wbRedGain = m_spinWbRed ? m_spinWbRed->value() : 100;
+    m_wbGreenGain = m_spinWbGreen ? m_spinWbGreen->value() : 100;
+    m_wbBlueGain = m_spinWbBlue ? m_spinWbBlue->value() : 100;
+    rebuildWhiteBalanceLuts();
+    syncWhiteBalanceUiFromState();
+
+    if (m_usingHardwareWb && m_camera && m_camera->isOpen()) {
+        if (!m_camera->setRgbGain(m_wbRedGain, m_wbGreenGain, m_wbBlueGain)) {
+            m_usingHardwareWb = false;
+            updateWhiteBalanceStatusLabel();
+        }
+    }
+    refreshWhiteBalancePreview();
 }
 
 void MainWindow::onAutoExposureToggled(bool checked)
@@ -4581,6 +5018,17 @@ void MainWindow::loadSettings()
         m_spinGain->setValue(settings.value("gain").toInt(1));
         m_chkAutoExposure->setChecked(settings.value("auto_exposure").toBool(true));
 
+        if (settings.contains("wb_auto") || settings.contains("wb_red_gain") ||
+            settings.contains("wb_green_gain") || settings.contains("wb_blue_gain")) {
+            m_wbHasSavedSettings = true;
+            m_wbAuto = settings.value("wb_auto").toBool(false);
+            m_wbRedGain = std::clamp(settings.value("wb_red_gain").toInt(100), 0, 400);
+            m_wbGreenGain = std::clamp(settings.value("wb_green_gain").toInt(100), 0, 400);
+            m_wbBlueGain = std::clamp(settings.value("wb_blue_gain").toInt(100), 0, 400);
+            rebuildWhiteBalanceLuts();
+            syncWhiteBalanceUiFromState();
+        }
+
         if (settings.contains("camera_mode") && m_comboCameraMode) {
             const QString mode = settings.value("camera_mode").toString("local").toLower();
             m_comboCameraMode->setCurrentIndex(mode == "remote" ? 1 : 0);
@@ -4720,6 +5168,10 @@ void MainWindow::saveSettings()
     settings["exposure_time"] = m_spinExposureTime->value();
     settings["gain"] = m_spinGain->value();
     settings["auto_exposure"] = m_chkAutoExposure->isChecked();
+    settings["wb_auto"] = m_wbAuto;
+    settings["wb_red_gain"] = m_wbRedGain;
+    settings["wb_green_gain"] = m_wbGreenGain;
+    settings["wb_blue_gain"] = m_wbBlueGain;
     settings["camera_mode"] = (m_comboCameraMode && m_comboCameraMode->currentIndex() == 1)
                                   ? QStringLiteral("remote")
                                   : QStringLiteral("local");

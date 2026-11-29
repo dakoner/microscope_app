@@ -1,4 +1,4 @@
-﻿#include "MindVisionCamera.h"
+#include "MindVisionCamera.h"
 #include "CameraNetworkProtocol.h"
 #include "VideoThread.h"
 
@@ -49,6 +49,7 @@ public:
     QImage takeLatestPreviewFrame(qint64 &timestampMs);
     void getPreviewStats(qulonglong &received, qulonglong &emitted, qulonglong &dropped);
     void setSyntheticParams(double exposureMs, int gain, bool autoExp, int aeTarget, int triggerMode);
+    void setSyntheticRgbGain(int r, int g, int b);
     void triggerSyntheticSoftware();
 
 public slots:
@@ -87,6 +88,9 @@ private:
     int m_synthAeTarget = 120;
     int m_synthTriggerMode = 0;
     int m_synthPendingTriggers = 0;
+    int m_synthWbR = 100;
+    int m_synthWbG = 100;
+    int m_synthWbB = 100;
 };
 
 CameraWorker::CameraWorker(CameraHandle handle, int width, int height, bool synthetic)
@@ -131,6 +135,14 @@ void CameraWorker::setSyntheticParams(double exposureMs, int gain, bool autoExp,
     m_synthTriggerMode = triggerMode;
 }
 
+void CameraWorker::setSyntheticRgbGain(int r, int g, int b)
+{
+    QMutexLocker locker(&m_synthMutex);
+    m_synthWbR = std::clamp(r, 0, 400);
+    m_synthWbG = std::clamp(g, 0, 400);
+    m_synthWbB = std::clamp(b, 0, 400);
+}
+
 void CameraWorker::triggerSyntheticSoftware()
 {
     QMutexLocker locker(&m_synthMutex);
@@ -162,19 +174,30 @@ QImage CameraWorker::renderSyntheticFrame(int frameIndex)
     int gain = 4;
     bool autoExp = true;
     int aeTarget = 120;
+    int wbR = 100;
+    int wbG = 100;
+    int wbB = 100;
     {
         QMutexLocker locker(&m_synthMutex);
         exposureMs = m_synthExposureMs;
         gain = m_synthGain;
         autoExp = m_synthAutoExp;
         aeTarget = m_synthAeTarget;
+        wbR = m_synthWbR;
+        wbG = m_synthWbG;
+        wbB = m_synthWbB;
     }
 
     QImage img(m_width, m_height, QImage::Format_RGB888);
     const int baseLevel = autoExp
         ? std::clamp(aeTarget, 30, 220)
         : std::clamp(static_cast<int>(exposureMs * 4.0 + gain * 3), 20, 240);
-    img.fill(QColor(baseLevel, baseLevel, std::min(255, baseLevel + 10)));
+    const auto scaleCh = [](int v, int gPct) -> int {
+        return std::clamp(static_cast<int>(std::lround(v * gPct / 100.0)), 0, 255);
+    };
+    img.fill(QColor(scaleCh(baseLevel, wbR),
+                    scaleCh(baseLevel, wbG),
+                    scaleCh(std::min(255, baseLevel + 10), wbB)));
 
     QPainter painter(&img);
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -361,6 +384,11 @@ struct RemoteCameraCachedState {
     int gainMin = 1;
     int gainMax = 400;
     bool remoteRecording = false;
+    bool wbSupported = false;
+    bool wbAuto = false;
+    int wbRGain = 100;
+    int wbGGain = 100;
+    int wbBGain = 100;
 };
 
 struct PendingRpcResult {
@@ -720,6 +748,11 @@ void RemoteCameraClientWorker::updateCachedStateFromJson(const QJsonObject &obj)
     if (obj.contains("gain_min")) m_state.gainMin = obj.value("gain_min").toInt();
     if (obj.contains("gain_max")) m_state.gainMax = obj.value("gain_max").toInt();
     if (obj.contains("remote_recording")) m_state.remoteRecording = obj.value("remote_recording").toBool();
+    if (obj.contains("wb_supported")) m_state.wbSupported = obj.value("wb_supported").toBool();
+    if (obj.contains("wb_auto")) m_state.wbAuto = obj.value("wb_auto").toBool();
+    if (obj.contains("wb_r_gain")) m_state.wbRGain = obj.value("wb_r_gain").toInt(100);
+    if (obj.contains("wb_g_gain")) m_state.wbGGain = obj.value("wb_g_gain").toInt(100);
+    if (obj.contains("wb_b_gain")) m_state.wbBGain = obj.value("wb_b_gain").toInt(100);
 }
 
 void RemoteCameraClientWorker::handleJsonPayload(const QByteArray &payload)
@@ -870,6 +903,10 @@ public:
           m_synthAnalogGain(4),
           m_synthAeTarget(120),
           m_synthTriggerMode(0),
+          m_synthWbAuto(false),
+          m_synthWbR(100),
+          m_synthWbG(100),
+          m_synthWbB(100),
           m_workerThread(nullptr),
           m_worker(nullptr),
           m_remoteThread(nullptr),
@@ -896,6 +933,10 @@ public:
     int m_synthAnalogGain;
     int m_synthAeTarget;
     int m_synthTriggerMode;
+    bool m_synthWbAuto;
+    int m_synthWbR;
+    int m_synthWbG;
+    int m_synthWbB;
 
     QThread *m_workerThread;
     CameraWorker *m_worker;
@@ -1286,6 +1327,7 @@ bool MindVisionCamera::start()
         d->m_worker->setSyntheticParams(d->m_synthExposureTimeMs, d->m_synthAnalogGain,
                                         d->m_synthAutoExposure, d->m_synthAeTarget,
                                         d->m_synthTriggerMode);
+        d->m_worker->setSyntheticRgbGain(d->m_synthWbR, d->m_synthWbG, d->m_synthWbB);
     }
     d->m_worker->moveToThread(d->m_workerThread);
 
@@ -1558,6 +1600,123 @@ int MindVisionCamera::getAeTarget()
     int target = 0;
     CameraGetAeTarget(d->m_hCamera, &target);
     return target;
+}
+
+bool MindVisionCamera::supportsHardwareWhiteBalance() const
+{
+    if (d->m_remoteMode) {
+        return d->m_remoteWorker && d->m_remoteWorker->cachedState().wbSupported;
+    }
+    return d->m_isOpen && !d->m_syntheticMode;
+}
+
+bool MindVisionCamera::setAutoWhiteBalance(bool enabled)
+{
+    if (d->m_remoteMode) {
+        if (!d->m_remoteWorker || !d->m_remoteWorker->cachedState().wbSupported) return false;
+        QJsonObject params{{"enabled", enabled}};
+        return d->m_remoteWorker->sendCommandSync("set_auto_wb", params);
+    }
+    if (!d->m_isOpen) return false;
+    if (d->m_syntheticMode) {
+        d->m_synthWbAuto = enabled;
+        return true;
+    }
+    return CameraSetWbMode(d->m_hCamera, enabled ? TRUE : FALSE) == CAMERA_STATUS_SUCCESS;
+}
+
+bool MindVisionCamera::getAutoWhiteBalance()
+{
+    if (d->m_remoteMode) {
+        if (!d->m_remoteWorker) return false;
+        return d->m_remoteWorker->cachedState().wbAuto;
+    }
+    if (!d->m_isOpen) return false;
+    if (d->m_syntheticMode) return d->m_synthWbAuto;
+    BOOL bAuto = FALSE;
+    CameraGetWbMode(d->m_hCamera, &bAuto);
+    return bAuto == TRUE;
+}
+
+bool MindVisionCamera::setOnceWhiteBalance()
+{
+    if (d->m_remoteMode) {
+        if (!d->m_remoteWorker || !d->m_remoteWorker->cachedState().wbSupported) return false;
+        return d->m_remoteWorker->sendCommandSync("set_once_wb", QJsonObject{});
+    }
+    if (!d->m_isOpen) return false;
+    if (d->m_syntheticMode) {
+        d->m_synthWbAuto = false;
+        // Neutralize the synthetic frame's slight +10 blue tint.
+        d->m_synthWbR = 103;
+        d->m_synthWbG = 103;
+        d->m_synthWbB = 95;
+        if (d->m_worker) {
+            d->m_worker->setSyntheticRgbGain(d->m_synthWbR, d->m_synthWbG, d->m_synthWbB);
+        }
+        return true;
+    }
+    CameraSetWbMode(d->m_hCamera, FALSE);
+    return CameraSetOnceWB(d->m_hCamera) == CAMERA_STATUS_SUCCESS;
+}
+
+bool MindVisionCamera::setRgbGain(int r, int g, int b)
+{
+    r = std::clamp(r, 0, 400);
+    g = std::clamp(g, 0, 400);
+    b = std::clamp(b, 0, 400);
+    if (d->m_remoteMode) {
+        if (!d->m_remoteWorker || !d->m_remoteWorker->cachedState().wbSupported) return false;
+        QJsonObject params{{"r", r}, {"g", g}, {"b", b}};
+        return d->m_remoteWorker->sendCommandSync("set_rgb_gain", params);
+    }
+    if (!d->m_isOpen) return false;
+    if (d->m_syntheticMode) {
+        d->m_synthWbAuto = false;
+        d->m_synthWbR = r;
+        d->m_synthWbG = g;
+        d->m_synthWbB = b;
+        if (d->m_worker) {
+            d->m_worker->setSyntheticRgbGain(r, g, b);
+        }
+        return true;
+    }
+    CameraSetWbMode(d->m_hCamera, FALSE);
+    return CameraSetGain(d->m_hCamera, r, g, b) == CAMERA_STATUS_SUCCESS;
+}
+
+bool MindVisionCamera::getRgbGain(int &r, int &g, int &b)
+{
+    if (d->m_remoteMode) {
+        if (!d->m_remoteWorker) {
+            r = g = b = 100;
+            return false;
+        }
+        const auto st = d->m_remoteWorker->cachedState();
+        r = st.wbRGain;
+        g = st.wbGGain;
+        b = st.wbBGain;
+        return st.wbSupported;
+    }
+    if (!d->m_isOpen) {
+        r = g = b = 100;
+        return false;
+    }
+    if (d->m_syntheticMode) {
+        r = d->m_synthWbR;
+        g = d->m_synthWbG;
+        b = d->m_synthWbB;
+        return true;
+    }
+    int gr = 100, gg = 100, gb = 100;
+    if (CameraGetGain(d->m_hCamera, &gr, &gg, &gb) == CAMERA_STATUS_SUCCESS) {
+        r = gr;
+        g = gg;
+        b = gb;
+        return true;
+    }
+    r = g = b = 100;
+    return false;
 }
 
 void MindVisionCamera::getExposureTimeRange(double &minMs, double &maxMs)

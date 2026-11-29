@@ -1,4 +1,4 @@
-﻿#ifndef MINDVISIONCAMERA_H
+#ifndef MINDVISIONCAMERA_H
 #define MINDVISIONCAMERA_H
 
 #include <QObject>
@@ -75,6 +75,14 @@ public:
     Q_INVOKABLE double getExposureTime(); // Milliseconds
     Q_INVOKABLE int getAnalogGain();
     Q_INVOKABLE int getAeTarget();
+
+    // White Balance (RGB gains in percent: 100 = 1.00x, range 0..400)
+    Q_INVOKABLE bool supportsHardwareWhiteBalance() const;
+    Q_INVOKABLE bool setAutoWhiteBalance(bool enabled);
+    Q_INVOKABLE bool getAutoWhiteBalance();
+    Q_INVOKABLE bool setOnceWhiteBalance();
+    Q_INVOKABLE bool setRgbGain(int r, int g, int b);
+    Q_INVOKABLE bool getRgbGain(int &r, int &g, int &b);
 
     // Capabilities
     Q_INVOKABLE void getExposureTimeRange(double &minMs, double &maxMs);

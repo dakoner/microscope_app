@@ -103,6 +103,102 @@
             </widget>
            </item>
            <item>
+            <widget class="QGroupBox" name="m_wbGroup">
+             <property name="title"><string>White Balance</string></property>
+             <layout class="QFormLayout" name="wbForm">
+              <item row="0" column="0" colspan="2">
+               <layout class="QHBoxLayout" name="wbBtnLayout">
+                <item>
+                 <widget class="QPushButton" name="m_btnWbOnce">
+                  <property name="text"><string>Auto WB (Once)</string></property>
+                  <property name="toolTip"><string>Balance colors once using the current frame to neutralize blue/warm color casts.</string></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QPushButton" name="m_btnWbReset">
+                  <property name="text"><string>Reset</string></property>
+                  <property name="toolTip"><string>Reset Red, Green, and Blue gains to 100%.</string></property>
+                 </widget>
+                </item>
+               </layout>
+              </item>
+              <item row="1" column="0" colspan="2">
+               <widget class="QCheckBox" name="m_chkAutoWb">
+                <property name="text"><string>Auto White Balance</string></property>
+               </widget>
+              </item>
+              <item row="2" column="0">
+               <widget class="QLabel" name="lblWbRed">
+                <property name="text"><string>Red Gain:</string></property>
+               </widget>
+              </item>
+              <item row="2" column="1">
+               <widget class="QSpinBox" name="m_spinWbRed">
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+                <property name="suffix"><string>%</string></property>
+               </widget>
+              </item>
+              <item row="3" column="0" colspan="2">
+               <widget class="QSlider" name="m_sliderWbRed">
+                <property name="orientation"><enum>Qt::Horizontal</enum></property>
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+               </widget>
+              </item>
+              <item row="4" column="0">
+               <widget class="QLabel" name="lblWbGreen">
+                <property name="text"><string>Green Gain:</string></property>
+               </widget>
+              </item>
+              <item row="4" column="1">
+               <widget class="QSpinBox" name="m_spinWbGreen">
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+                <property name="suffix"><string>%</string></property>
+               </widget>
+              </item>
+              <item row="5" column="0" colspan="2">
+               <widget class="QSlider" name="m_sliderWbGreen">
+                <property name="orientation"><enum>Qt::Horizontal</enum></property>
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+               </widget>
+              </item>
+              <item row="6" column="0">
+               <widget class="QLabel" name="lblWbBlue">
+                <property name="text"><string>Blue Gain:</string></property>
+               </widget>
+              </item>
+              <item row="6" column="1">
+               <widget class="QSpinBox" name="m_spinWbBlue">
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+                <property name="suffix"><string>%</string></property>
+               </widget>
+              </item>
+              <item row="7" column="0" colspan="2">
+               <widget class="QSlider" name="m_sliderWbBlue">
+                <property name="orientation"><enum>Qt::Horizontal</enum></property>
+                <property name="minimum"><number>0</number></property>
+                <property name="maximum"><number>400</number></property>
+                <property name="value"><number>100</number></property>
+               </widget>
+              </item>
+              <item row="8" column="0" colspan="2">
+               <widget class="QLabel" name="m_lblWbStatus">
+                <property name="text"><string>Mode: Software LUT</string></property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
             <spacer name="exposureSpacer">
              <property name="orientation"><enum>Qt::Vertical</enum></property>
              <property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property>

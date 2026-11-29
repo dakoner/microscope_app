@@ -313,6 +313,14 @@ public:
             obj["exposure_step_ms"] = m_camera->getExposureTimeStep();
             obj["gain_min"] = minGain;
             obj["gain_max"] = maxGain;
+
+            int wbR = 100, wbG = 100, wbB = 100;
+            m_camera->getRgbGain(wbR, wbG, wbB);
+            obj["wb_supported"] = true;
+            obj["wb_auto"] = m_camera->getAutoWhiteBalance();
+            obj["wb_r_gain"] = wbR;
+            obj["wb_g_gain"] = wbG;
+            obj["wb_b_gain"] = wbB;
         }
         if (m_lastFrameWidth > 0 && m_lastFrameHeight > 0) {
             obj["width"] = m_lastFrameWidth;
@@ -955,6 +963,17 @@ public slots:
             updateCachedTelemetry();
         } else if (cmd == "set_ae_target") {
             ok = m_camera->setAeTarget(params.value("target").toInt(120));
+            updateCachedTelemetry();
+        } else if (cmd == "set_auto_wb") {
+            ok = m_camera->setAutoWhiteBalance(params.value("enabled").toBool(false));
+            updateCachedTelemetry();
+        } else if (cmd == "set_once_wb") {
+            ok = m_camera->setOnceWhiteBalance();
+            updateCachedTelemetry();
+        } else if (cmd == "set_rgb_gain") {
+            ok = m_camera->setRgbGain(params.value("r").toInt(100),
+                                      params.value("g").toInt(100),
+                                      params.value("b").toInt(100));
             updateCachedTelemetry();
         } else if (cmd == "set_roi") {
             ok = m_camera->setRoi(params.value("enable").toBool(false));

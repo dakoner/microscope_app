@@ -24,6 +24,7 @@
 #include <QElapsedTimer>
 #include <QSet>
 #include <QString>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -136,6 +137,10 @@ private slots:
     void onStrobePolarityChanged(int index);
     void onStrobeDelayChanged(int value);
     void onStrobeWidthChanged(int value);
+    void onAutoWbToggled(bool checked);
+    void onWbOnceClicked();
+    void onWbResetClicked();
+    void onWbGainSpinChanged();
     void pollCameraParams();
 
     // Frame pipeline
@@ -236,6 +241,12 @@ private:
     void updateHistogramPointer(const QPointF &pos);
     void updateColorPicker(const QPointF &pos);
     void applyCameraSettings();
+    void rebuildWhiteBalanceLuts();
+    void syncWhiteBalanceUiFromState();
+    void applySoftwareWhiteBalance(QImage &image) const;
+    bool computeAutoWhiteBalanceGains(const QImage &image, int &rOut, int &gOut, int &bOut) const;
+    void refreshWhiteBalancePreview();
+    void updateWhiteBalanceStatusLabel();
     void initMosaicPanel(bool forceRecreate = false);
     void loadSettings();
     void saveSettings();
@@ -398,6 +409,20 @@ private:
     // mosaic, recordings, and click-to-center stay aligned with the stage axes.
     bool m_microscopeInverted = false;
 
+    // White balance (hardware ISP when supported, fast 256-entry RGB LUT fallback otherwise)
+    bool m_usingHardwareWb = false;
+    bool m_wbAuto = false;
+    bool m_wbHasSavedSettings = false;
+    int m_wbRedGain = 100;
+    int m_wbGreenGain = 100;
+    int m_wbBlueGain = 100;
+    bool m_wbLutIdentity = true;
+    std::array<uchar, 256> m_wbLutR{};
+    std::array<uchar, 256> m_wbLutG{};
+    std::array<uchar, 256> m_wbLutB{};
+    QImage m_lastRawFrame;
+    double m_lastAutoWbTime = 0.0;
+
     // Camera real-time drag-to-pan state & visual feedback
     bool m_cameraPanning = false;
     bool m_cameraPanMoved = false;
@@ -484,6 +509,17 @@ private:
     QSpinBox *m_spinStrobeDelay = nullptr;
     QSpinBox *m_spinStrobeWidth = nullptr;
     QGroupBox *m_controlsGroup = nullptr;
+    QGroupBox *m_wbGroup = nullptr;
+    QPushButton *m_btnWbOnce = nullptr;
+    QPushButton *m_btnWbReset = nullptr;
+    QCheckBox *m_chkAutoWb = nullptr;
+    QSpinBox *m_spinWbRed = nullptr;
+    QSlider *m_sliderWbRed = nullptr;
+    QSpinBox *m_spinWbGreen = nullptr;
+    QSlider *m_sliderWbGreen = nullptr;
+    QSpinBox *m_spinWbBlue = nullptr;
+    QSlider *m_sliderWbBlue = nullptr;
+    QLabel *m_lblWbStatus = nullptr;
     QGroupBox *m_triggerGroup = nullptr;
     QGroupBox *m_triggerParamsGroup = nullptr;
     QGroupBox *m_extTriggerGroup = nullptr;
