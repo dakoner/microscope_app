@@ -23,14 +23,19 @@ class MosaicPanel : public QWidget
     Q_OBJECT
 public:
     static constexpr int TILE_SIZE = 512;
-    static constexpr double SCALE_FACTOR = 0.1;
+    static constexpr double SCALE_FACTOR = 0.15;
 
     MosaicPanel(double stageWidthMm, double stageHeightMm,
                 double rulerCalibrationPxPerMm, QWidget *parent = nullptr);
 
     void clearMosaic();
     void updateMosaic(const QImage &cameraFrame, double cncXMm, double cncYMm,
-                      bool stitchFrame = true);
+                      bool stitchFrame = true,
+                      int maxQualityScore = 255,
+                      bool alignToExisting = false,
+                      double velXMmPerSec = 0.0,
+                      double velYMmPerSec = 0.0,
+                      QPointF *alignedShiftMmOut = nullptr);
     void setCncPosition(double xMm, double yMm);
     // Highlights scan regions given in stage millimetres and feeds them to the
     // scan configuration panel through selectionsChanged().
@@ -55,8 +60,13 @@ private slots:
     void onWaypointMoved(const QString &waypointId, double imgX, double imgY);
 
 private:
+    void ensureCenterWeightLut(int frameW, int frameH);
+    bool alignFrameToMosaic(const QImage &scaledFrame, int nominalDrawX, int nominalDrawY,
+                            double velXMmPerSec, double velYMmPerSec,
+                            int &shiftXOut, int &shiftYOut) const;
     void blendIntoTile(QImage &tile, QImage &coverage, int destX, int destY,
-                       const QImage &source);
+                       const QImage &scaledRgb32, int srcOffsetX, int srcOffsetY,
+                       int regionW, int regionH, int maxQualityScore);
 
     double m_stageWidthMm;
     double m_stageHeightMm;
@@ -76,6 +86,10 @@ private:
 
     int m_cameraFrameWidthPx = 0;
     int m_cameraFrameHeightPx = 0;
+    int m_weightLutW = 0;
+    int m_weightLutH = 0;
+    QVector<float> m_weightLutX;
+    QVector<float> m_weightLutY;
 };
 
 #endif // MOSAICPANEL_H

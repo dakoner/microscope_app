@@ -77,6 +77,7 @@ signals:
     void logSignal(const QString &msg);
     void stateUpdated(const QString &state);
     void positionUpdated(double x, double y, double z);
+    void positionUpdatedWithTimestamp(double x, double y, double z, qint64 sourceTimestampMs);
     void scanStartReady();
     void scanRowStartReady();
     void scanRowReady();
@@ -98,7 +99,7 @@ public slots:
 
 private slots:
     void onConnectToggled(bool checked);
-    void onLogMessage(const std::string &msg);
+    void onLogMessage(const std::string &msg, qint64 sourceTimestampMs = 0);
     void onSerialStatusChanged(bool connected);
     void enqueueCommand(const QString &cmd);
     void processQueue();
@@ -133,7 +134,7 @@ private:
     };
 
     void setupUi();
-    void parseStatus(const QString &statusStr);
+    void parseStatus(const QString &statusStr, qint64 sourceTimestampMs = 0);
     bool flushPendingScanEventIfIdle();
     void updateAutofocusControlsEnabled();
     void beginFocusMove();
@@ -148,6 +149,8 @@ private:
     QTimer m_serialPollTimer;
     QTimer m_statusPollTimer;
     int m_statusPollIntervalMs = 100;
+    QElapsedTimer m_lastStatusRxTimer;
+    QElapsedTimer m_lastStatusUiTimer;
 
     QComboBox *m_serialPortCombo = nullptr;
     QPushButton *m_refreshButton = nullptr;

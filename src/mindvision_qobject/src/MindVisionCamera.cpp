@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
+#include <utility>
 
 // SDK Header
 #include "CameraApi.h"
@@ -405,7 +407,8 @@ public:
     explicit RemoteCameraClientWorker(const QString &host, quint16 port, int jpegQuality);
     ~RemoteCameraClientWorker() override;
 
-    QImage takeLatestPreviewFrame(qint64 &timestampMs);
+    QImage takeLatestPreviewFrame(qint64 &timestampMs, bool *hasMoreOut = nullptr);
+    void setPreviewQueueDepth(int maxFrames);
     void getPreviewStats(qulonglong &received, qulonglong &emitted, qulonglong &dropped);
     RemoteCameraCachedState cachedState() const;
     void setEndpoint(const QString &host, quint16 port);
@@ -460,8 +463,8 @@ private:
     int m_fpsFrameCount = 0;
 
     QMutex m_previewMutex;
-    QImage m_latestPreviewFrame;
-    qint64 m_latestPreviewTimestampMs = 0;
+    std::deque<std::pair<QImage, qint64>> m_previewQueue;
+    std::size_t m_maxPreviewQueueDepth = 1;
     qulonglong m_previewFramesReceived = 0;
     qulonglong m_previewFramesEmitted = 0;
     qulonglong m_previewFramesDropped = 0;
@@ -532,15 +535,35 @@ RemoteCameraCachedState RemoteCameraClientWorker::cachedState() const
     return m_state;
 }
 
-QImage RemoteCameraClientWorker::takeLatestPreviewFrame(qint64 &timestampMs)
+void RemoteCameraClientWorker::setPreviewQueueDepth(int maxFrames)
 {
     QMutexLocker locker(&m_previewMutex);
-    m_previewPending = false;
-    timestampMs = m_latestPreviewTimestampMs;
-    if (!m_latestPreviewFrame.isNull()) {
-        ++m_previewFramesEmitted;
+    m_maxPreviewQueueDepth = static_cast<std::size_t>(std::clamp(maxFrames, 1, 8));
+    while (m_previewQueue.size() > m_maxPreviewQueueDepth) {
+        m_previewQueue.pop_front();
+        ++m_previewFramesDropped;
     }
-    return m_latestPreviewFrame;
+}
+
+QImage RemoteCameraClientWorker::takeLatestPreviewFrame(qint64 &timestampMs, bool *hasMoreOut)
+{
+    QMutexLocker locker(&m_previewMutex);
+    if (m_previewQueue.empty()) {
+        m_previewPending = false;
+        timestampMs = 0;
+        if (hasMoreOut) *hasMoreOut = false;
+        return QImage();
+    }
+    auto item = std::move(m_previewQueue.front());
+    m_previewQueue.pop_front();
+    timestampMs = item.second;
+    ++m_previewFramesEmitted;
+    const bool hasMore = !m_previewQueue.empty();
+    if (!hasMore) {
+        m_previewPending = false;
+    }
+    if (hasMoreOut) *hasMoreOut = hasMore;
+    return item.first;
 }
 
 void RemoteCameraClientWorker::getPreviewStats(qulonglong &received, qulonglong &emitted, qulonglong &dropped)
@@ -856,13 +879,14 @@ void RemoteCameraClientWorker::handleFramePayload(const QByteArray &payload)
     {
         QMutexLocker locker(&m_previewMutex);
         ++m_previewFramesReceived;
-        m_latestPreviewFrame = decoded;
-        m_latestPreviewTimestampMs = timestampMs;
+        while (m_previewQueue.size() >= m_maxPreviewQueueDepth) {
+            m_previewQueue.pop_front();
+            ++m_previewFramesDropped;
+        }
+        m_previewQueue.emplace_back(decoded, timestampMs);
         if (!m_previewPending) {
             m_previewPending = true;
             shouldNotifyPreview = true;
-        } else {
-            ++m_previewFramesDropped;
         }
     }
     if (shouldNotifyPreview) {
@@ -874,7 +898,7 @@ void RemoteCameraClientWorker::handleFramePayload(const QByteArray &payload)
         qulonglong droppedFrames = 0;
         {
             QMutexLocker locker(&m_previewMutex);
-            queueSize = m_previewPending ? 1ULL : 0ULL;
+            queueSize = static_cast<qulonglong>(m_previewQueue.size());
             droppedFrames = m_previewFramesDropped;
         }
         emit queueStatsChanged(queueSize, droppedFrames);
@@ -924,6 +948,7 @@ public:
     QString m_remoteHost;
     quint16 m_remotePort;
     int m_remoteJpegQuality;
+    int m_previewQueueDepth = 1;
 
     // Synthetic mode configuration
     bool m_syntheticMode;
@@ -954,6 +979,7 @@ public:
         }
         m_remoteThread = new QThread;
         m_remoteWorker = new RemoteCameraClientWorker(m_remoteHost, m_remotePort, m_remoteJpegQuality);
+        m_remoteWorker->setPreviewQueueDepth(m_previewQueueDepth);
         m_remoteWorker->moveToThread(m_remoteThread);
 
         QObject::connect(m_remoteThread, &QThread::started,
@@ -1421,16 +1447,30 @@ void MindVisionCamera::clearRecordingTarget()
     d->m_recordingTarget = nullptr;
 }
 
+void MindVisionCamera::setPreviewQueueDepth(int maxFrames)
+{
+    d->m_previewQueueDepth = std::clamp(maxFrames, 1, 8);
+    if (d->m_remoteWorker) {
+        d->m_remoteWorker->setPreviewQueueDepth(d->m_previewQueueDepth);
+    }
+}
+
 void MindVisionCamera::deliverLatestFrame()
 {
     if (d->m_remoteMode) {
         if (d->m_remoteWorker == nullptr) {
             return;
         }
+        // Deliver one frame per event-loop turn so Qt always paints the Mosaic tab and
+        // drains CNC pose sockets between frames instead of stalling on a batch burst.
         qint64 timestampMs = 0;
-        QImage frame = d->m_remoteWorker->takeLatestPreviewFrame(timestampMs);
+        bool hasMore = false;
+        QImage frame = d->m_remoteWorker->takeLatestPreviewFrame(timestampMs, &hasMore);
         if (!frame.isNull()) {
             emit frameReady(frame, timestampMs);
+        }
+        if (hasMore) {
+            QMetaObject::invokeMethod(this, &MindVisionCamera::deliverLatestFrame, Qt::QueuedConnection);
         }
         return;
     }

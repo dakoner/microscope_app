@@ -904,14 +904,15 @@ MainWindow::MainWindow(QWidget *parent)
         }
 
         if (!image.isNull()) {
-            m_lastRawFrame = image;
+            const double nowMono = monotonicNowSec();
+            const bool needRawCache = m_lastRawFrame.isNull() || (nowMono - m_lastRawFrameCacheSec) >= 0.25;
             if (!m_usingHardwareWb) {
                 if (m_wbAuto) {
                     const double now = nowSec();
                     if (now - m_lastAutoWbTime >= 0.5) {
                         m_lastAutoWbTime = now;
                         int tr = 100, tg = 100, tb = 100;
-                        if (computeAutoWhiteBalanceGains(m_lastRawFrame, tr, tg, tb)) {
+                        if (computeAutoWhiteBalanceGains(image, tr, tg, tb)) {
                             m_wbRedGain = std::clamp(static_cast<int>(std::lround(0.35 * tr + 0.65 * m_wbRedGain)), 10, 400);
                             m_wbGreenGain = std::clamp(static_cast<int>(std::lround(0.35 * tg + 0.65 * m_wbGreenGain)), 10, 400);
                             m_wbBlueGain = std::clamp(static_cast<int>(std::lround(0.35 * tb + 0.65 * m_wbBlueGain)), 10, 400);
@@ -920,7 +921,15 @@ MainWindow::MainWindow(QWidget *parent)
                         }
                     }
                 }
+                if (needRawCache) {
+                    m_lastRawFrame = image.copy();
+                    m_lastRawFrameCacheSec = nowMono;
+                }
+                // Mutate image in-place (refcount == 1) without triggering a 3.9 MB CoW copy per frame.
                 applySoftwareWhiteBalance(image);
+            } else if (needRawCache) {
+                m_lastRawFrame = image;
+                m_lastRawFrameCacheSec = nowMono;
             }
         }
 
@@ -998,7 +1007,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     // CNC panel
     if (m_cncControlPanel) {
-        connect(m_cncControlPanel, &CNCControlPanel::positionUpdated, this, &MainWindow::onCncPositionUpdated);
+        connect(m_cncControlPanel, &CNCControlPanel::positionUpdatedWithTimestamp, this, &MainWindow::onCncPositionUpdated);
         connect(m_cncControlPanel, &CNCControlPanel::stateUpdated, this, &MainWindow::onCncStateUpdated);
         connect(m_cncControlPanel, &CNCControlPanel::scanFinished, this, &MainWindow::onScanFinished);
         connect(m_cncControlPanel, &CNCControlPanel::scanRowStartReady, this, &MainWindow::onScanRowStartReady);
@@ -1387,6 +1396,8 @@ void MainWindow::onMicroscopeModeChanged(bool inverted)
     if (m_mosaicPanel) {
         m_mosaicPanel->clearMosaic();
     }
+    m_pendingLiveMosaicFrames.clear();
+    m_hasLastLiveMosaicPose = false;
 
     log(inverted
             ? QStringLiteral("Microscope mode: Inverted (vertical image flip enabled; mosaic cleared).")
@@ -2307,6 +2318,8 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
         if (m_mosaicPanel) {
             m_mosaicPanel->clearMosaic();
+            m_pendingLiveMosaicFrames.clear();
+            m_hasLastLiveMosaicPose = false;
             log("Mosaic cleared.");
         }
         event->accept();
@@ -2393,7 +2406,21 @@ void MainWindow::refreshVideoLabel()
     if (m_currentPixmap.isNull()) return;
 
     QSize labelSize = m_videoLabel->size();
-    QPixmap display = m_currentPixmap.copy();
+    const bool needRulerOverlay = (m_rulerActive && m_hasRulerStart);
+#if MICROSCOPE_ENABLE_YOLO
+    const bool needYoloOverlay = (m_yoloInferenceActive && !m_latestDetections.empty());
+#else
+    const bool needYoloOverlay = false;
+#endif
+    const bool needMotionOverlay = m_motionTrackActive;
+    const bool showActivePanEarly = m_cameraPanning &&
+        std::hypot(m_cameraPanCurrent.x() - m_cameraPanStart.x(),
+                   m_cameraPanCurrent.y() - m_cameraPanStart.y()) >= 3.0;
+    const bool showFeedbackPanEarly = !showActivePanEarly && m_cameraPanFeedbackExpireMs > 0 &&
+        QDateTime::currentMSecsSinceEpoch() < m_cameraPanFeedbackExpireMs;
+    const bool needOverlayCopy = needRulerOverlay || needYoloOverlay || needMotionOverlay ||
+                                 showActivePanEarly || showFeedbackPanEarly;
+    QPixmap display = needOverlayCopy ? m_currentPixmap.copy() : m_currentPixmap;
 
     // Draw ruler if active
     if (m_rulerActive && m_hasRulerStart) {
@@ -2617,7 +2644,7 @@ void MainWindow::refreshVideoLabel()
     m_videoLabel->setPixmap(display.scaled(labelSize, Qt::KeepAspectRatio, Qt::FastTransformation));
     m_lastVideoLabelSize = labelSize;
 
-    if (m_videoPipLabel && !m_currentPixmap.isNull()) {
+    if (m_videoPipLabel && m_videoPipLabel->isVisible() && !m_currentPixmap.isNull()) {
         m_videoPipLabel->setPixmap(m_currentPixmap.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
     }
 }
@@ -3467,11 +3494,10 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         updateMotionTrackingUi(false);
     }
 
-    if (m_videoPipLabel && !m_currentPixmap.isNull()) {
+    bool videoTabVisible = m_centerTabs->currentWidget() == m_videoLabel;
+    if (!videoTabVisible && m_videoPipLabel && !m_currentPixmap.isNull()) {
         m_videoPipLabel->setPixmap(m_currentPixmap.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
     }
-
-    bool videoTabVisible = m_centerTabs->currentWidget() == m_videoLabel;
     if (videoTabVisible) {
         refreshVideoLabel();
     }
@@ -3482,9 +3508,12 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         updateIntensityProfile(m_rulerStart, end, &image);
     }
 
+    const double effectiveLiveLagSec =
+        (std::abs(m_scanPoseLagSec) > 1e-6) ? m_scanPoseLagSec : m_autoLivePoseLagSec;
     double poseX = m_currentCncXMm;
     double poseY = m_currentCncYMm;
-    interpolatedPoseAt(frameTimestampSec - m_scanPoseLagSec, poseX, poseY);
+    interpolatedPoseAt(frameTimestampSec - (m_isScanning ? m_scanPoseLagSec : effectiveLiveLagSec),
+                       poseX, poseY);
 
     const bool shouldUpdateMosaicOverlay =
         m_mosaicPanel &&
@@ -3499,18 +3528,32 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         m_pendingScanFrames.push_back({image, frameTimestampSec, m_scanCaptureSegmentNumber});
         flushPendingScanFrames(false);
     } else if (shouldUpdateMosaicOverlay) {
-        const bool shouldStitchMosaicFrame = !m_isScanning;
-        m_mosaicPanel->updateMosaic(image, poseX, poseY, shouldStitchMosaicFrame);
-        if (shouldStitchMosaicFrame) {
+        if (m_isScanning) {
+            m_mosaicPanel->updateMosaic(image, poseX, poseY, false);
+        } else if (m_cncState == QLatin1String("Run") || m_cncState == QLatin1String("Jog")) {
+            constexpr std::size_t kMaxPendingLiveFrames = 6;
+            while (m_pendingLiveMosaicFrames.size() >= kMaxPendingLiveFrames) {
+                m_pendingLiveMosaicFrames.pop_front();
+            }
+            m_pendingLiveMosaicFrames.push_back({image, frameTimestampSec, 0});
+            const bool stitched = flushPendingLiveMosaicFrames(false);
+            if (!stitched) {
+                // Keep the green live viewport rectangle responsive without double-painting
+                // the Mosaic widget when a frame was already stitched above.
+                m_mosaicPanel->updateMosaic(image, poseX, poseY, false);
+            }
+        } else {
+            if (!m_pendingLiveMosaicFrames.empty()) {
+                flushPendingLiveMosaicFrames(true);
+            }
+            m_mosaicPanel->updateMosaic(image, poseX, poseY, true);
+            m_hasLastLiveMosaicPose = true;
+            m_lastLiveMosaicPoseXMm = poseX;
+            m_lastLiveMosaicPoseYMm = poseY;
             m_lastMosaicUpdateTime = nowSec();
             ++m_framesWrittenToMosaicCount;
             updateFrameStatsLabel();
-        }
-        if (m_mosaicPipLabel) {
-            QPixmap mosaicPixmap = m_mosaicPanel->createPreview(m_mosaicPipLabel->size());
-            if (!mosaicPixmap.isNull()) {
-                m_mosaicPipLabel->setPixmap(mosaicPixmap);
-            }
+            maybeUpdateMosaicPipPreview(false);
         }
     }
 
@@ -4385,8 +4428,15 @@ void MainWindow::updateIntensityProfile(QPointF p1, QPointF p2, const QImage *im
 
 void MainWindow::updateHistogram(const QImage &image)
 {
-    if (m_histogramWidget)
-        m_histogramWidget->setImage(image);
+    if (!m_histogramWidget || !m_histogramWidget->isVisible()) {
+        return;
+    }
+    const double nowMono = monotonicNowSec();
+    if ((nowMono - m_lastHistogramUpdateSec) < 0.10) {
+        return;
+    }
+    m_lastHistogramUpdateSec = nowMono;
+    m_histogramWidget->setImage(image);
 }
 
 void MainWindow::updateHistogramPointer(const QPointF &pos)
@@ -4853,6 +4903,8 @@ void MainWindow::initMosaicPanel(bool forceRecreate)
     }
 
     // Clear old contents of the mosaic tab
+    m_pendingLiveMosaicFrames.clear();
+    m_hasLastLiveMosaicPose = false;
     auto *layout = qobject_cast<QVBoxLayout *>(m_mosaicTabContainer->layout());
     while (QLayoutItem *item = layout->takeAt(0)) {
         delete item->widget();
@@ -4915,19 +4967,23 @@ void MainWindow::initMosaicPanel(bool forceRecreate)
     syncWaypointsToMosaic();
 }
 
-void MainWindow::onCncPositionUpdated(double x, double y, double z)
+void MainWindow::onCncPositionUpdated(double x, double y, double z, qint64 sourceTimestampMs)
 {
     m_currentCncXMm = x;
     m_currentCncYMm = y;
     m_currentCncZMm = z;
     m_hasCncPosition = true;
-    addPoseSample(x, y, monotonicNowSec());
+    const double poseTsSec =
+        (sourceTimestampMs > 0) ? resolveFrameTimestampSec(sourceTimestampMs) : monotonicNowSec();
+    addPoseSample(x, y, poseTsSec);
     if (m_mosaicPanel)
         m_mosaicPanel->setCncPosition(x, y);
     if (m_waypointPanel)
         m_waypointPanel->setCurrentPosition(x, y, z, true);
     if (!m_pendingScanFrames.empty())
         flushPendingScanFrames(false);
+    if (!m_pendingLiveMosaicFrames.empty())
+        flushPendingLiveMosaicFrames(false);
 }
 
 double MainWindow::monotonicNowSec() const
@@ -4965,11 +5021,13 @@ void MainWindow::flushPendingScanFrames(bool forceAll)
         return;
 
     const double nowMonotonic = monotonicNowSec();
+    const double effectiveLagSec =
+        (std::abs(m_scanPoseLagSec) > 1e-6) ? m_scanPoseLagSec : m_autoLivePoseLagSec;
     bool stitchedAny = false;
 
     while (!m_pendingScanFrames.empty()) {
         const PendingScanFrame &front = m_pendingScanFrames.front();
-        const double targetPoseSec = front.frameTimestampSec - m_scanPoseLagSec;
+        const double targetPoseSec = front.frameTimestampSec - effectiveLagSec;
         const bool hasBracketingPose =
             !m_poseSamples.empty() && m_poseSamples.back().timestampSec >= targetPoseSec;
         const bool timedOut = (nowMonotonic - front.frameTimestampSec) > 0.5;
@@ -4982,15 +5040,51 @@ void MainWindow::flushPendingScanFrames(bool forceAll)
 
         double poseX = m_currentCncXMm;
         double poseY = m_currentCncYMm;
-        interpolatedPoseAt(item.frameTimestampSec - m_scanPoseLagSec, poseX, poseY);
+        double vx = 0.0;
+        double vy = 0.0;
+        interpolatedPoseAndVelocityAt(item.frameTimestampSec - effectiveLagSec, poseX, poseY, vx, vy);
 
         appendScanFrameMetadata(item.image.width(), item.image.height(),
                                 item.frameTimestampSec, poseX, poseY, item.segmentNumber);
 
+        // Always update the live Mosaic tab on every bracketed scan frame with full priority (255)
+        // so scan rows smoothly populate and overwrite any prior preview tiles.
+        // Keyframe-gate only the full-resolution 1280x1024 scan_composite.tif buffer (~10% FOV).
+        const double minFovMm = std::min(m_scanFovXMm, m_scanFovYMm);
+        const double keyframeStepMm = (minFovMm > 0.0) ? (minFovMm * 0.10) : 0.0;
+        const bool isFirstInStrip = (m_scanCompositeLastSegment != item.segmentNumber);
+        const bool isLastInFlush = (forceAll && m_pendingScanFrames.empty());
+        const double distFromLastMm = std::hypot(poseX - m_scanCompositeLastPoseXMm,
+                                                 poseY - m_scanCompositeLastPoseYMm);
+        const bool shouldStampComposite =
+            isFirstInStrip || isLastInFlush || keyframeStepMm <= 0.0 || distFromLastMm >= keyframeStepMm;
+
+        const double speedMmPerSec = std::hypot(vx, vy);
+        QPointF alignedShiftMm(0.0, 0.0);
         if (m_mosaicPanel) {
-            m_mosaicPanel->updateMosaic(item.image, poseX, poseY, true);
+            const bool doOpticalAlign = !isFirstInStrip && speedMmPerSec >= 1.5;
+            m_mosaicPanel->updateMosaic(item.image, poseX, poseY, true, 255,
+                                        doOpticalAlign, vx, vy, &alignedShiftMm);
         }
-        updateScanCompositeBuffer(item.image, poseX, poseY);
+        const double alignedX = poseX + alignedShiftMm.x();
+        const double alignedY = poseY + alignedShiftMm.y();
+        if (shouldStampComposite) {
+            updateScanCompositeBuffer(item.image, alignedX, alignedY);
+            m_scanCompositeLastSegment = item.segmentNumber;
+            m_scanCompositeLastPoseXMm = alignedX;
+            m_scanCompositeLastPoseYMm = alignedY;
+        }
+
+        if (std::abs(m_scanPoseLagSec) <= 1e-6 &&
+            speedMmPerSec >= 1.5 &&
+            std::hypot(alignedShiftMm.x(), alignedShiftMm.y()) > 1e-5) {
+            const double shiftAlongV =
+                (alignedShiftMm.x() * vx + alignedShiftMm.y() * vy) / speedMmPerSec;
+            const double lagObs = std::clamp(effectiveLagSec - shiftAlongV / speedMmPerSec,
+                                             0.0, 0.15);
+            m_autoLivePoseLagSec += 0.15 * (lagObs - m_autoLivePoseLagSec);
+        }
+
         m_lastMosaicUpdateTime = nowSec();
         ++m_framesWrittenToMosaicCount;
         stitchedAny = true;
@@ -4998,17 +5092,140 @@ void MainWindow::flushPendingScanFrames(bool forceAll)
 
     if (stitchedAny) {
         updateFrameStatsLabel();
-        if (m_mosaicPanel && m_mosaicPipLabel) {
-            QPixmap mosaicPixmap = m_mosaicPanel->createPreview(m_mosaicPipLabel->size());
-            if (!mosaicPixmap.isNull()) {
-                m_mosaicPipLabel->setPixmap(mosaicPixmap);
+        maybeUpdateMosaicPipPreview(forceAll);
+    }
+}
+
+void MainWindow::maybeUpdateMosaicPipPreview(bool force)
+{
+    if (!m_mosaicPanel || !m_mosaicPipLabel || !m_mosaicPipLabel->isVisible()) {
+        return;
+    }
+    const double nowMonotonic = monotonicNowSec();
+    if (!force && (nowMonotonic - m_lastMosaicPipUpdateSec) < 0.20) {
+        return;
+    }
+    m_lastMosaicPipUpdateSec = nowMonotonic;
+    QPixmap mosaicPixmap = m_mosaicPanel->createPreview(m_mosaicPipLabel->size());
+    if (!mosaicPixmap.isNull()) {
+        m_mosaicPipLabel->setPixmap(mosaicPixmap);
+    }
+}
+
+bool MainWindow::flushPendingLiveMosaicFrames(bool forceAll)
+{
+    if (m_pendingLiveMosaicFrames.empty() || !m_mosaicPanel || m_isScanning) {
+        if (m_isScanning) {
+            m_pendingLiveMosaicFrames.clear();
+        }
+        return false;
+    }
+
+    const double nowMonotonic = monotonicNowSec();
+    const double effectiveLagSec =
+        (std::abs(m_scanPoseLagSec) > 1e-6) ? m_scanPoseLagSec : m_autoLivePoseLagSec;
+    const double exposureSec =
+        (m_spinExposureTime && m_spinExposureTime->value() > 0.0)
+            ? (m_spinExposureTime->value() * 1e-3)
+            : 0.005;
+    bool stitchedAny = false;
+
+    while (!m_pendingLiveMosaicFrames.empty()) {
+        const PendingScanFrame &front = m_pendingLiveMosaicFrames.front();
+        const double targetPoseSec = front.frameTimestampSec - effectiveLagSec;
+        const bool hasBracketingPose =
+            !m_poseSamples.empty() && m_poseSamples.back().timestampSec >= targetPoseSec;
+        const bool timedOut = (nowMonotonic - front.frameTimestampSec) > 0.25;
+
+        if (!forceAll && !hasBracketingPose && !timedOut)
+            break;
+
+        PendingScanFrame item = std::move(m_pendingLiveMosaicFrames.front());
+        m_pendingLiveMosaicFrames.pop_front();
+
+        // While actively moving, drop stale unbracketed frames rather than stamping at a lagged pose.
+        const bool stageMoving = (m_cncState == QLatin1String("Run") || m_cncState == QLatin1String("Jog"));
+        if (!forceAll && !hasBracketingPose && timedOut && stageMoving) {
+            continue;
+        }
+
+        double poseX = m_currentCncXMm;
+        double poseY = m_currentCncYMm;
+        double vx = 0.0;
+        double vy = 0.0;
+        interpolatedPoseAndVelocityAt(item.frameTimestampSec - effectiveLagSec, poseX, poseY, vx, vy);
+
+        double minStepMm = 0.0;
+        if (m_rulerCalibration > 0.0 && item.image.width() > 0 && item.image.height() > 0) {
+            const double minFovMm = std::min(item.image.width(), item.image.height()) / m_rulerCalibration;
+            // 18% FOV step still gives >5x overlapping coverage for Voronoi center-priority seams
+            // while avoiding redundant mosaic/ZNCC work on every jog frame.
+            minStepMm = minFovMm * 0.18;
+        }
+        const bool isLastForced = (forceAll && m_pendingLiveMosaicFrames.empty());
+        const double distMm = std::hypot(poseX - m_lastLiveMosaicPoseXMm, poseY - m_lastLiveMosaicPoseYMm);
+        if (!m_hasLastLiveMosaicPose || isLastForced || minStepMm <= 0.0 || distMm >= minStepMm) {
+            const double speedMmPerSec = std::hypot(vx, vy);
+            const double blurMosaicPx =
+                (m_rulerCalibration > 0.0)
+                    ? (speedMmPerSec * exposureSec * m_rulerCalibration * MosaicPanel::SCALE_FACTOR)
+                    : 0.0;
+
+            int maxQuality = 255;
+            if (blurMosaicPx > 6.0) {
+                // Heavily streaked rapid slew: fill empty space only, never degrade sharper tiles.
+                maxQuality = 60;
+            } else if (speedMmPerSec >= 4.0) {
+                maxQuality = 130;
+            } else if (speedMmPerSec >= 1.2) {
+                maxQuality = 180;
+            } else if (speedMmPerSec >= 0.08) {
+                maxQuality = 225;
+            }
+
+            QPointF alignedShiftMm(0.0, 0.0);
+            // Skip ZNCC on pure Z-jogs or stationary frames.
+            const bool shouldAlign = (speedMmPerSec >= 0.08);
+            m_mosaicPanel->updateMosaic(item.image, poseX, poseY, true, maxQuality,
+                                        shouldAlign, vx, vy, &alignedShiftMm);
+
+            // Online camera-vs-stage latency calibration from high-confidence optical matches.
+            if (std::abs(m_scanPoseLagSec) <= 1e-6 &&
+                speedMmPerSec >= 0.35 &&
+                std::hypot(alignedShiftMm.x(), alignedShiftMm.y()) > 1e-5) {
+                const double shiftAlongV =
+                    (alignedShiftMm.x() * vx + alignedShiftMm.y() * vy) / speedMmPerSec;
+                const double lagObs = std::clamp(effectiveLagSec - shiftAlongV / speedMmPerSec,
+                                                 0.0, 0.15);
+                m_autoLivePoseLagSec += 0.15 * (lagObs - m_autoLivePoseLagSec);
+            }
+
+            m_hasLastLiveMosaicPose = true;
+            m_lastLiveMosaicPoseXMm = poseX + alignedShiftMm.x();
+            m_lastLiveMosaicPoseYMm = poseY + alignedShiftMm.y();
+            m_lastMosaicUpdateTime = nowSec();
+            ++m_framesWrittenToMosaicCount;
+            stitchedAny = true;
+
+            // Cap live non-scan stitching to 1 frame per GUI tick so jog video stays responsive.
+            if (!forceAll) {
+                break;
             }
         }
     }
+
+    if (stitchedAny) {
+        updateFrameStatsLabel();
+        maybeUpdateMosaicPipPreview(forceAll);
+    }
+    return stitchedAny;
 }
 
 void MainWindow::addPoseSample(double x, double y, double timestampSec)
 {
+    if (!m_poseSamples.empty() && timestampSec < m_poseSamples.back().timestampSec) {
+        timestampSec = m_poseSamples.back().timestampSec;
+    }
     m_poseSamples.push_back({timestampSec, x, y});
 
     constexpr std::size_t kMaxPoseSamples = 512;
@@ -5026,6 +5243,16 @@ void MainWindow::addPoseSample(double x, double y, double timestampSec)
 
 bool MainWindow::interpolatedPoseAt(double timestampSec, double &xOut, double &yOut) const
 {
+    double vx = 0.0;
+    double vy = 0.0;
+    return interpolatedPoseAndVelocityAt(timestampSec, xOut, yOut, vx, vy);
+}
+
+bool MainWindow::interpolatedPoseAndVelocityAt(double timestampSec, double &xOut, double &yOut,
+                                               double &vxOut, double &vyOut) const
+{
+    vxOut = 0.0;
+    vyOut = 0.0;
     if (m_poseSamples.empty())
         return false;
 
@@ -5044,6 +5271,13 @@ bool MainWindow::interpolatedPoseAt(double timestampSec, double &xOut, double &y
     if (timestampSec >= m_poseSamples.back().timestampSec) {
         xOut = m_poseSamples.back().xMm;
         yOut = m_poseSamples.back().yMm;
+        const PoseSample &prev = m_poseSamples[m_poseSamples.size() - 2];
+        const PoseSample &last = m_poseSamples.back();
+        const double dt = last.timestampSec - prev.timestampSec;
+        if (dt > 1e-4 && dt < 0.5) {
+            vxOut = (last.xMm - prev.xMm) / dt;
+            vyOut = (last.yMm - prev.yMm) / dt;
+        }
         return true;
     }
 
@@ -5056,6 +5290,10 @@ bool MainWindow::interpolatedPoseAt(double timestampSec, double &xOut, double &y
             const double alpha = (dt > 1e-9) ? (timestampSec - left.timestampSec) / dt : 0.0;
             xOut = left.xMm + alpha * (right.xMm - left.xMm);
             yOut = left.yMm + alpha * (right.yMm - left.yMm);
+            if (dt > 1e-4 && dt < 0.5) {
+                vxOut = (right.xMm - left.xMm) / dt;
+                vyOut = (right.yMm - left.yMm) / dt;
+            }
             return true;
         }
     }
@@ -5065,7 +5303,19 @@ bool MainWindow::interpolatedPoseAt(double timestampSec, double &xOut, double &y
 
 void MainWindow::onCncStateUpdated(const QString &state)
 {
+    const bool wasMoving = (m_cncState == QLatin1String("Run") || m_cncState == QLatin1String("Jog"));
     m_cncState = state;
+    const bool isMoving = (m_cncState == QLatin1String("Run") || m_cncState == QLatin1String("Jog"));
+    if (m_cncControlPanel && !m_isScanning && isMoving != wasMoving) {
+        // On remote camera_server (e.g. gork), keep '?' polling at 100 ms during manual moves so
+        // stage_send_raw never contends with the server's USB camera stream; FluidNC auto-reports
+        // ($Report/Interval) already supply high-rate motion poses without polling.
+        const int movingIntervalMs = m_cncControlPanel->isRemoteMode() ? 100 : 40;
+        m_cncControlPanel->setStatusPollIntervalMs(isMoving ? movingIntervalMs : 100);
+    }
+    if (!isMoving && !m_pendingLiveMosaicFrames.empty()) {
+        flushPendingLiveMosaicFrames(true);
+    }
 }
 
 void MainWindow::onAutofocusStarted()
@@ -5299,11 +5549,15 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     m_scanFovYMm = orientedH / scanScaleYPxPerMm();
     m_scanStepX = m_scanFovXMm * 0.75;
 
-    m_cncControlPanel->setStatusPollIntervalMs(25);
+    m_cncControlPanel->setStatusPollIntervalMs(m_cncControlPanel->isRemoteMode() ? 50 : 25);
+    if (m_camera)
+        m_camera->setPreviewQueueDepth(4);
     m_cncControlPanel->sendCommand("G90");
     m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
     if (!setupNextScanRegion()) {
         m_isScanning = false;
+        if (m_camera)
+            m_camera->setPreviewQueueDepth(1);
         m_cncControlPanel->setStatusPollIntervalMs(100);
         m_cncControlPanel->setAutofocusAllowed(true);
         if (m_scanPanel)
@@ -5393,6 +5647,8 @@ void MainWindow::cancelScan()
 {
     if (!m_isScanning) return;
     m_isScanning = false;
+    if (m_camera)
+        m_camera->setPreviewQueueDepth(1);
     m_pendingScanFrames.clear();
     stopScanRecording(false);
     m_scanRegions.clear();
@@ -5421,6 +5677,8 @@ void MainWindow::onScanFinished()
         return;
 
     m_isScanning = false;
+    if (m_camera)
+        m_camera->setPreviewQueueDepth(1);
     m_scanRegions.clear();
     m_scanRegionIndex = 0;
     if (m_cncControlPanel) {
@@ -5708,6 +5966,9 @@ void MainWindow::resetScanCompositeBuffer()
     m_scanCompositeHeightPx = 0;
     m_scanCompositeSourceFrameWidthPx = 0;
     m_scanCompositeSourceFrameHeightPx = 0;
+    m_scanCompositeLastSegment = -1;
+    m_scanCompositeLastPoseXMm = 0.0;
+    m_scanCompositeLastPoseYMm = 0.0;
 }
 
 void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm, double stageYmm)
@@ -5730,22 +5991,44 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
     if (source.isNull())
         return;
 
-    const double fovWidthMm = static_cast<double>(source.width()) / scaleX;
-    const double fovHeightMm = static_cast<double>(source.height()) / scaleY;
+    const int srcW = source.width();
+    const int srcH = source.height();
+    if (m_scanCompositeWeightLutW != srcW || m_scanCompositeWeightLutH != srcH) {
+        m_scanCompositeWeightLutW = srcW;
+        m_scanCompositeWeightLutH = srcH;
+        m_scanCompositeWeightLutX.resize(srcW);
+        m_scanCompositeWeightLutY.resize(srcH);
+        constexpr double kPi = 3.14159265358979323846;
+        for (int x = 0; x < srcW; ++x) {
+            m_scanCompositeWeightLutX[x] = static_cast<float>(std::sin(kPi * (x + 0.5) / srcW));
+        }
+        for (int y = 0; y < srcH; ++y) {
+            m_scanCompositeWeightLutY[y] = static_cast<float>(std::sin(kPi * (y + 0.5) / srcH));
+        }
+    }
+
+    const double fovWidthMm = static_cast<double>(srcW) / scaleX;
+    const double fovHeightMm = static_cast<double>(srcH) / scaleY;
     const double tlXmm = stageXmm - (fovWidthMm / 2.0);
     const double tlYmm = stageYmm - (fovHeightMm / 2.0);
 
     const int drawX = static_cast<int>(std::lround((tlXmm - m_scanXMin) * scaleX));
     const int drawY = static_cast<int>(std::lround((tlYmm - m_scanYMin) * scaleY));
-    const QRect frameRect(drawX, drawY, source.width(), source.height());
+    const QRect frameRect(drawX, drawY, srcW, srcH);
     const QRect bufferRect(0, 0, m_scanCompositeWidthPx, m_scanCompositeHeightPx);
     const QRect intersection = frameRect.intersected(bufferRect);
     if (intersection.isEmpty())
         return;
 
+    // Center-priority Voronoi compositing with a narrow midpoint seam blend band:
+    // preserves the sharpest, least-vignetted optical-center pixels and prevents
+    // trailing frame edges or jittered frames from blurring already-centered regions.
+    constexpr int kBlendBand = 12;
+
     for (int y = 0; y < intersection.height(); ++y) {
         const int destY = intersection.y() + y;
         const int srcY = intersection.y() - frameRect.y() + y;
+        const float wy = m_scanCompositeWeightLutY[srcY];
         const QRgb *srcLine = reinterpret_cast<const QRgb *>(source.constScanLine(srcY));
         QRgb *destLine = reinterpret_cast<QRgb *>(m_scanCompositeImage.scanLine(destY));
         uchar *coverageLine = m_scanCompositeCoverage.scanLine(destY);
@@ -5753,13 +6036,27 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
         for (int x = 0; x < intersection.width(); ++x) {
             const int destX = intersection.x() + x;
             const int srcX = intersection.x() - frameRect.x() + x;
-            if (coverageLine[destX]) {
-                destLine[destX] = ((destLine[destX] >> 1) & 0x7F7F7F7F)
-                                + ((srcLine[srcX] >> 1) & 0x7F7F7F7F);
-            } else {
+            const int newQ = std::clamp(
+                static_cast<int>(std::lround(1.0f + 254.0f * m_scanCompositeWeightLutX[srcX] * wy)),
+                1, 255);
+            const int prevQ = coverageLine[destX];
+
+            if (prevQ == 0 || newQ >= prevQ + kBlendBand) {
                 destLine[destX] = srcLine[srcX];
+                coverageLine[destX] = static_cast<uchar>(newQ);
+            } else if (newQ > prevQ - kBlendBand) {
+                const int alpha = ((newQ - (prevQ - kBlendBand)) * 256) / (2 * kBlendBand);
+                const int inv = 256 - alpha;
+                const QRgb dst = destLine[destX];
+                const QRgb src = srcLine[srcX];
+                const int r = (qRed(dst) * inv + qRed(src) * alpha + 128) >> 8;
+                const int g = (qGreen(dst) * inv + qGreen(src) * alpha + 128) >> 8;
+                const int b = (qBlue(dst) * inv + qBlue(src) * alpha + 128) >> 8;
+                destLine[destX] = qRgb(r, g, b);
+                if (newQ > prevQ) {
+                    coverageLine[destX] = static_cast<uchar>(newQ);
+                }
             }
-            coverageLine[destX] = 255;
         }
     }
 }

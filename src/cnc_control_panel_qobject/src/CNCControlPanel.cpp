@@ -53,11 +53,10 @@ CNCControlPanel::CNCControlPanel(QWidget *parent)
     m_serialWorker = new SerialWorker(this);
     setupUi();
 
-    m_serialWorker->register_log_callback([this](std::string msg) {
-        QMetaObject::invokeMethod(this, [this, msg = QString::fromStdString(msg)]() {
-            onLogMessage(msg.toStdString());
-        }, Qt::QueuedConnection);
-    });
+    connect(m_serialWorker, &SerialWorker::stage_log_timestamped,
+            this, [this](const QString &msg, qint64 tsMs) {
+                onLogMessage(msg.toStdString(), tsMs);
+            }, Qt::QueuedConnection);
     m_serialWorker->register_status_callback([this](bool connected) {
         QMetaObject::invokeMethod(this, [this, connected]() {
             onSerialStatusChanged(connected);
@@ -451,7 +450,7 @@ void CNCControlPanel::onConnectToggled(bool checked)
     }
 }
 
-void CNCControlPanel::onLogMessage(const std::string &msg)
+void CNCControlPanel::onLogMessage(const std::string &msg, qint64 sourceTimestampMs)
 {
     QString qmsg = QString::fromStdString(msg);
 
@@ -461,7 +460,7 @@ void CNCControlPanel::onLogMessage(const std::string &msg)
         RxKind kind = classifyRx(rxContent, normalized);
 
         if (kind == RxStatus) {
-            parseStatus(normalized.mid(1, normalized.size() - 2));
+            parseStatus(normalized.mid(1, normalized.size() - 2), sourceTimestampMs);
         } else if (kind == RxOk || kind == RxError) {
             if (m_logWindow)
                 m_logWindow->appendPlainText(qmsg);
@@ -514,11 +513,17 @@ void CNCControlPanel::onLogMessage(const std::string &msg)
     }
 }
 
-void CNCControlPanel::parseStatus(const QString &statusStr)
+void CNCControlPanel::parseStatus(const QString &statusStr, qint64 sourceTimestampMs)
 {
+    m_lastStatusRxTimer.restart();
+    const bool uiDue = !m_lastStatusUiTimer.isValid() || m_lastStatusUiTimer.elapsed() >= 65;
+
     QStringList parts = statusStr.split('|');
+    const bool stateChanged = !parts.isEmpty() && (parts[0] != m_lastState);
     if (!parts.isEmpty()) {
-        m_statusLabel->setText(parts[0]);
+        if (stateChanged || uiDue) {
+            m_statusLabel->setText(parts[0]);
+        }
         emit stateUpdated(parts[0]);
 
         // Release internal scan markers once the controller is truly idle.
@@ -559,10 +564,14 @@ void CNCControlPanel::parseStatus(const QString &statusStr)
         m_lastXPosition = x;
         m_lastYPosition = y;
         m_lastZPosition = z;
-        m_wposXLabel->setText(QString::number(x, 'f', 3));
-        m_wposYLabel->setText(QString::number(y, 'f', 3));
-        m_wposZLabel->setText(QString::number(z, 'f', 3));
+        if (stateChanged || uiDue) {
+            m_wposXLabel->setText(QString::number(x, 'f', 3));
+            m_wposYLabel->setText(QString::number(y, 'f', 3));
+            m_wposZLabel->setText(QString::number(z, 'f', 3));
+            m_lastStatusUiTimer.restart();
+        }
         emit positionUpdated(x, y, z);
+        emit positionUpdatedWithTimestamp(x, y, z, sourceTimestampMs);
     }
 }
 
@@ -680,6 +689,14 @@ bool CNCControlPanel::flushPendingScanEventIfIdle()
 
 void CNCControlPanel::pollStatus()
 {
+    // If FluidNC auto-reporting ($Report/Interval) is already pushing fresh status lines
+    // during motion, skip sending redundant '?' polls (especially important over remote TCP
+    // where each poll hits the remote camera_server event loop and serial port).
+    if ((m_lastState == QLatin1String("Run") || m_lastState == QLatin1String("Jog")) &&
+        m_lastStatusRxTimer.isValid() &&
+        m_lastStatusRxTimer.elapsed() < std::max(80, m_statusPollIntervalMs)) {
+        return;
+    }
     m_serialWorker->send_raw_command("?");
 }
 

@@ -42,6 +42,7 @@ public:
 
 signals:
     void log_signal(const QString& msg);
+    void stage_log_timestamped(const QString& msg, qint64 timestampMs);
     void connection_status(bool connected);
 
 private slots:
@@ -51,7 +52,7 @@ private slots:
     void handleSocketDisconnected();
 
 private:
-    void emitLog(const QString& msg);
+    void emitLog(const QString& msg, qint64 timestampMs = 0);
     void emitStatus(bool connected);
     bool ensureRemoteSocketConnected(int timeoutMs = 800);
     void drainRemotePackets();

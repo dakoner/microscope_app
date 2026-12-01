@@ -123,6 +123,7 @@ public:
 
     void setRecordingTarget(VideoThread *target);
     void clearRecordingTarget();
+    void setPreviewQueueDepth(int maxFrames);
 
 signals:
     // Signal for UI to update (connect this to your QML or Widget)

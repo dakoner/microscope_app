@@ -317,8 +317,6 @@ QPixmap MosaicWidget::createViewportPreview(const QSize &size) const
     preview.fill(QColor(20, 20, 20));
 
     QPainter painter(&preview);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
 
     double scaleW = double(size.width()) / visibleImage.width();
     double scaleH = double(size.height()) / visibleImage.height();
@@ -373,19 +371,23 @@ QPixmap MosaicWidget::createViewportPreview(const QSize &size) const
         painter.drawEllipse(wp.imagePos, r, r);
     }
 
-    if (m_gridWidth > 0 && m_gridHeight > 0) {
-        QPen pen(QColor(128, 128, 128, 100), 1.0 / scale);
+    if (m_gridWidth > 0 && m_gridHeight > 0 &&
+        m_gridWidth * scale >= 8.0 && m_gridHeight * scale >= 8.0) {
+        QPen pen(QColor(128, 128, 128, 100), 0.0);
         painter.setPen(pen);
-        int maxLines = 2000;
-        int numV = m_totalWidth / m_gridWidth;
-        if (numV < maxLines) {
-            for (int i = 1; i <= numV; ++i)
-                painter.drawLine(i * m_gridWidth, 0, i * m_gridWidth, m_totalHeight);
+        const int iStartX = std::max(1, static_cast<int>(std::ceil(visibleImage.left() / m_gridWidth)));
+        const int iEndX = std::min(m_totalWidth / m_gridWidth, static_cast<int>(std::floor(visibleImage.right() / m_gridWidth)));
+        if (iEndX - iStartX < 300) {
+            for (int i = iStartX; i <= iEndX; ++i)
+                painter.drawLine(QPointF(i * m_gridWidth, visibleImage.top()),
+                                 QPointF(i * m_gridWidth, visibleImage.bottom()));
         }
-        int numH = m_totalHeight / m_gridHeight;
-        if (numH < maxLines) {
-            for (int i = 1; i <= numH; ++i)
-                painter.drawLine(0, i * m_gridHeight, m_totalWidth, i * m_gridHeight);
+        const int iStartY = std::max(1, static_cast<int>(std::ceil(visibleImage.top() / m_gridHeight)));
+        const int iEndY = std::min(m_totalHeight / m_gridHeight, static_cast<int>(std::floor(visibleImage.bottom() / m_gridHeight)));
+        if (iEndY - iStartY < 300) {
+            for (int i = iStartY; i <= iEndY; ++i)
+                painter.drawLine(QPointF(visibleImage.left(), i * m_gridHeight),
+                                 QPointF(visibleImage.right(), i * m_gridHeight));
         }
     }
 
@@ -443,7 +445,6 @@ void MosaicWidget::wheelEvent(QWheelEvent *event)
 void MosaicWidget::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing);
     painter.fillRect(rect(), QColor(20, 20, 20));
 
     if (m_totalWidth > 0 && m_totalHeight > 0) {
@@ -451,11 +452,15 @@ void MosaicWidget::paintEvent(QPaintEvent *)
         painter.translate(m_panOffset);
         painter.scale(m_zoomFactor, m_zoomFactor);
 
-        // Visible region in image coordinates for tile culling
+        // Visible region in image coordinates for tile & grid culling
         QRectF visibleImage(-m_panOffset.x() / m_zoomFactor,
                             -m_panOffset.y() / m_zoomFactor,
                             width() / m_zoomFactor,
                             height() / m_zoomFactor);
+        const double visLeft = std::max(0.0, visibleImage.left());
+        const double visTop = std::max(0.0, visibleImage.top());
+        const double visRight = std::min(static_cast<double>(m_totalWidth), visibleImage.right());
+        const double visBottom = std::min(static_cast<double>(m_totalHeight), visibleImage.bottom());
 
         for (auto it = m_tiles.constBegin(); it != m_tiles.constEnd(); ++it) {
             int row = it.key().first;
@@ -487,16 +492,20 @@ void MosaicWidget::paintEvent(QPaintEvent *)
             painter.drawRect(m_currentFrameRect);
         }
 
-        // Overlay circles
-        for (const auto &[center, radius] : m_overlayCircles) {
-            QPen pen(QColor(255, 196, 0), 3.0 / m_zoomFactor);
-            painter.setPen(pen);
-            painter.setBrush(Qt::NoBrush);
-            painter.drawEllipse(center, radius, radius);
+        // Overlay circles (enable AA only for curved geometry)
+        if (!m_overlayCircles.isEmpty()) {
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            for (const auto &[center, radius] : m_overlayCircles) {
+                QPen pen(QColor(255, 196, 0), 3.0 / m_zoomFactor);
+                painter.setPen(pen);
+                painter.setBrush(Qt::NoBrush);
+                painter.drawEllipse(center, radius, radius);
+            }
+            painter.setRenderHint(QPainter::Antialiasing, false);
         }
 
-        // Millimetre grid (always visible)
-        if (m_stageWidthMm > 0 && m_calibrationPxPerMm > 0) {
+        // Millimetre grid (always visible, culled to viewport)
+        if (m_stageWidthMm > 0 && m_calibrationPxPerMm > 0 && visRight > visLeft && visBottom > visTop) {
             double scaleFactor = double(m_totalWidth) / (m_stageWidthMm * m_calibrationPxPerMm);
             double pxPerMm = m_calibrationPxPerMm * scaleFactor;
             // Pick a nice mm spacing so we get ~10-40 lines
@@ -508,30 +517,35 @@ void MosaicWidget::paintEvent(QPaintEvent *)
             else if (rawStep >= 5) nice = 5;
             else if (rawStep >= 2) nice = 2;
             double stepPx = nice * pxPerMm;
-            if (stepPx > 1) {
-                QPen pen(QColor(100, 100, 100, 80), 1.0 / m_zoomFactor);
+            if (stepPx * m_zoomFactor >= 6.0) {
+                QPen pen(QColor(100, 100, 100, 80), 0.0); // cosmetic 1px pen
                 painter.setPen(pen);
-                for (double x = stepPx; x < m_totalWidth; x += stepPx)
-                    painter.drawLine(QPointF(x, 0), QPointF(x, m_totalHeight));
-                for (double y = stepPx; y < m_totalHeight; y += stepPx)
-                    painter.drawLine(QPointF(0, y), QPointF(m_totalWidth, y));
+                const double xStart = std::max(stepPx, std::ceil(visLeft / stepPx) * stepPx);
+                for (double x = xStart; x < visRight; x += stepPx)
+                    painter.drawLine(QPointF(x, visTop), QPointF(x, visBottom));
+                const double yStart = std::max(stepPx, std::ceil(visTop / stepPx) * stepPx);
+                for (double y = yStart; y < visBottom; y += stepPx)
+                    painter.drawLine(QPointF(visLeft, y), QPointF(visRight, y));
             }
         }
 
-        // Camera FOV grid
-        if (m_gridWidth > 0 && m_gridHeight > 0) {
-            QPen pen(QColor(128, 128, 128, 100), 1.0 / m_zoomFactor);
+        // Camera FOV grid (culled to viewport; skip when sub-8px on screen)
+        if (m_gridWidth > 0 && m_gridHeight > 0 &&
+            m_gridWidth * m_zoomFactor >= 8.0 && m_gridHeight * m_zoomFactor >= 8.0 &&
+            visRight > visLeft && visBottom > visTop) {
+            QPen pen(QColor(128, 128, 128, 100), 0.0); // cosmetic 1px pen
             painter.setPen(pen);
-            int maxLines = 2000;
-            int numV = m_totalWidth / m_gridWidth;
-            if (numV < maxLines) {
-                for (int i = 1; i <= numV; ++i)
-                    painter.drawLine(i * m_gridWidth, 0, i * m_gridWidth, m_totalHeight);
+            const int iStartX = std::max(1, static_cast<int>(std::ceil(visLeft / m_gridWidth)));
+            const int iEndX = std::min(m_totalWidth / m_gridWidth, static_cast<int>(std::floor(visRight / m_gridWidth)));
+            if (iEndX - iStartX < 500) {
+                for (int i = iStartX; i <= iEndX; ++i)
+                    painter.drawLine(QPointF(i * m_gridWidth, visTop), QPointF(i * m_gridWidth, visBottom));
             }
-            int numH = m_totalHeight / m_gridHeight;
-            if (numH < maxLines) {
-                for (int i = 1; i <= numH; ++i)
-                    painter.drawLine(0, i * m_gridHeight, m_totalWidth, i * m_gridHeight);
+            const int iStartY = std::max(1, static_cast<int>(std::ceil(visTop / m_gridHeight)));
+            const int iEndY = std::min(m_totalHeight / m_gridHeight, static_cast<int>(std::floor(visBottom / m_gridHeight)));
+            if (iEndY - iStartY < 500) {
+                for (int i = iStartY; i <= iEndY; ++i)
+                    painter.drawLine(QPointF(visLeft, i * m_gridHeight), QPointF(visRight, i * m_gridHeight));
             }
         }
 
@@ -542,6 +556,7 @@ void MosaicWidget::paintEvent(QPaintEvent *)
         // Waypoint markers drawn in widget coordinates so pins and labels stay crisp at any zoom.
         if (!m_waypoints.isEmpty()) {
             painter.save();
+            painter.setRenderHint(QPainter::Antialiasing, true);
             QFont labelFont = painter.font();
             labelFont.setPointSize(8);
             labelFont.setBold(true);

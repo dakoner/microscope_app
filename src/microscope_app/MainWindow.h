@@ -186,7 +186,8 @@ private slots:
   void onColorPickerToggled(bool checked);
 
   // Mosaic / Scan
-  void onCncPositionUpdated(double x, double y, double z);
+  void onCncPositionUpdated(double x, double y, double z,
+                            qint64 sourceTimestampMs = 0);
   void onCncStateUpdated(const QString &state);
   void onMosaicMoveRequested(double x, double y);
   void onMosaicScanRequested(double xMin, double yMin, double xMax,
@@ -243,7 +244,12 @@ private:
   void addPoseSample(double x, double y, double timestampSec);
   bool interpolatedPoseAt(double timestampSec, double &xOut,
                           double &yOut) const;
+  bool interpolatedPoseAndVelocityAt(double timestampSec, double &xOut,
+                                     double &yOut, double &vxOut,
+                                     double &vyOut) const;
   void flushPendingScanFrames(bool forceAll);
+  bool flushPendingLiveMosaicFrames(bool forceAll);
+  void maybeUpdateMosaicPipPreview(bool force = false);
   void syncUi();
   void updateSliderFromTime(double current, double minVal, double maxVal);
   void refreshVideoLabel();
@@ -370,6 +376,13 @@ private:
     int m_scanCompositeHeightPx = 0;
     int m_scanCompositeSourceFrameWidthPx = 0;
     int m_scanCompositeSourceFrameHeightPx = 0;
+    int m_scanCompositeWeightLutW = 0;
+    int m_scanCompositeWeightLutH = 0;
+    QVector<float> m_scanCompositeWeightLutX;
+    QVector<float> m_scanCompositeWeightLutY;
+    int m_scanCompositeLastSegment = -1;
+    double m_scanCompositeLastPoseXMm = 0.0;
+    double m_scanCompositeLastPoseYMm = 0.0;
 
   struct ScanFrameMetadata {
     int frameIndex = 0;
@@ -395,9 +408,17 @@ private:
   QElapsedTimer m_poseClock;
   std::deque<PoseSample> m_poseSamples;
   std::deque<PendingScanFrame> m_pendingScanFrames;
+  std::deque<PendingScanFrame> m_pendingLiveMosaicFrames;
+  bool m_hasLastLiveMosaicPose = false;
+  double m_lastLiveMosaicPoseXMm = 0.0;
+  double m_lastLiveMosaicPoseYMm = 0.0;
   bool m_hasFrameClockOffset = false;
   double m_frameClockOffsetSec = 0.0;
   double m_scanPoseLagSec = 0.0;
+  double m_autoLivePoseLagSec = 0.0;
+  double m_lastMosaicPipUpdateSec = 0.0;
+  double m_lastRawFrameCacheSec = 0.0;
+  double m_lastHistogramUpdateSec = 0.0;
 
 #if MICROSCOPE_ENABLE_YOLO
   // YOLO Inference / Tardigrade tracking

@@ -1058,7 +1058,18 @@ public slots:
             session->stageSubscribed = true;
             const QString stageCmd = params.value("command").toString();
             ok = sendStageCommand(stageCmd, &errorMsg);
-            extraResult["stage"] = buildStageStateJson();
+            // Fast-path reply: do NOT query USB camera SDK or scan /sys serial ports on high-rate stage commands!
+            QJsonObject resp;
+            resp["id"] = reqId;
+            resp["ok"] = ok;
+            resp["result"] = QJsonObject();
+            if (!errorMsg.isEmpty()) {
+                resp["error"] = errorMsg;
+            }
+            if (session->socket && session->socket->state() == QAbstractSocket::ConnectedState) {
+                session->socket->write(CameraNet::packJsonPacket(resp));
+            }
+            return;
         } else if (cmd == "stage_send_raw") {
             session->stageSubscribed = true;
             QByteArray rawBytes;
@@ -1068,7 +1079,18 @@ public slots:
                 rawBytes = params.value("command").toString().toLatin1();
             }
             ok = sendStageRawCommand(rawBytes, &errorMsg);
-            extraResult["stage"] = buildStageStateJson();
+            // Fast-path reply: do NOT query USB camera SDK or scan /sys serial ports on every '?' poll!
+            QJsonObject resp;
+            resp["id"] = reqId;
+            resp["ok"] = ok;
+            resp["result"] = QJsonObject();
+            if (!errorMsg.isEmpty()) {
+                resp["error"] = errorMsg;
+            }
+            if (session->socket && session->socket->state() == QAbstractSocket::ConnectedState) {
+                session->socket->write(CameraNet::packJsonPacket(resp));
+            }
+            return;
         } else {
             ok = false;
             errorMsg = QString("Unknown command: %1").arg(cmd);

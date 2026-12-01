@@ -35,12 +35,13 @@ void SerialWorker::register_status_callback(std::function<void(bool)> cb)
     m_status_cb = std::move(cb);
 }
 
-void SerialWorker::emitLog(const QString& msg)
+void SerialWorker::emitLog(const QString& msg, qint64 timestampMs)
 {
     if (m_log_cb) {
         m_log_cb(msg.toStdString());
     }
     emit log_signal(msg);
+    emit stage_log_timestamped(msg, timestampMs);
 }
 
 void SerialWorker::emitStatus(bool connected)
@@ -168,7 +169,7 @@ void SerialWorker::drainRemotePackets()
             const QJsonObject obj = doc.object();
             if (obj.contains(QStringLiteral("event"))) {
                 m_pendingRemoteEvents.append(obj);
-            } else if (obj.contains(QStringLiteral("id"))) {
+            } else if (m_inSyncRequest && obj.contains(QStringLiteral("id"))) {
                 const qint64 respId = obj.value(QStringLiteral("id")).toInteger(0);
                 m_lastResponseById.insert(respId, obj);
             }
@@ -187,8 +188,9 @@ void SerialWorker::dispatchRemoteEvents()
         const QString evType = ev.value(QStringLiteral("event")).toString();
         if (evType == QStringLiteral("stage_log")) {
             const QString msg = ev.value(QStringLiteral("message")).toString();
+            const qint64 tsMs = ev.value(QStringLiteral("timestamp_ms")).toInteger(0);
             if (!msg.isEmpty()) {
-                emitLog(msg);
+                emitLog(msg, tsMs);
             }
         } else if (evType == QStringLiteral("stage_status")) {
             const bool connected = ev.value(QStringLiteral("connected")).toBool(false);
