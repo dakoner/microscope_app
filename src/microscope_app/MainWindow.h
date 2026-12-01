@@ -224,6 +224,8 @@ private:
   void createCameraConnectionPanel();
   void createTrackingTab(int insertIndex);
   void updateMotionTrackingUi(bool force = false);
+  bool isManualJogging() const;
+  void setTrackingPausedForJog(bool paused);
   void updateStageFollowForTracks(const QImage &image);
   void syncCameraConnectionFromUi();
   void updateCameraConnectionStatusLabel();
@@ -437,6 +439,8 @@ private:
   MovingObjectTracker m_motionTracker;
   std::vector<TrackedObject> m_latestMotionTracks;
   bool m_motionTrackActive = false;
+  bool m_trackingPausedForJog = false;
+  bool m_followMoveInFlight = false;
   bool m_motionShowTrails = true;
   bool m_motionHasPrevStage = false;
   double m_motionPrevStageXMm = 0.0;

@@ -2408,11 +2408,12 @@ void MainWindow::refreshVideoLabel()
     QSize labelSize = m_videoLabel->size();
     const bool needRulerOverlay = (m_rulerActive && m_hasRulerStart);
 #if MICROSCOPE_ENABLE_YOLO
-    const bool needYoloOverlay = (m_yoloInferenceActive && !m_latestDetections.empty());
+    const bool needYoloOverlay = (m_yoloInferenceActive && !m_trackingPausedForJog && !m_latestDetections.empty());
 #else
     const bool needYoloOverlay = false;
 #endif
-    const bool needMotionOverlay = m_motionTrackActive;
+    const bool needMotionOverlay = (m_motionTrackActive && !m_trackingPausedForJog &&
+                                    (!m_latestMotionTracks.empty() || m_followedTrackId > 0));
     const bool showActivePanEarly = m_cameraPanning &&
         std::hypot(m_cameraPanCurrent.x() - m_cameraPanStart.x(),
                    m_cameraPanCurrent.y() - m_cameraPanStart.y()) >= 3.0;
@@ -2438,7 +2439,7 @@ void MainWindow::refreshVideoLabel()
 
 #if MICROSCOPE_ENABLE_YOLO
     // Draw YOLO detections if inference is active
-    if (m_yoloInferenceActive && !m_latestDetections.empty()) {
+    if (m_yoloInferenceActive && !m_trackingPausedForJog && !m_latestDetections.empty()) {
         QPainter painter(&display);
         for (const Detection &det : m_latestDetections) {
             // Draw bounding box in green
@@ -2461,7 +2462,8 @@ void MainWindow::refreshVideoLabel()
 #endif
 
     // Draw CV moving-object tracks (with approximate object permanence styling)
-    if (m_motionTrackActive) {
+    if (m_motionTrackActive && !m_trackingPausedForJog &&
+        (!m_latestMotionTracks.empty() || m_followedTrackId > 0)) {
         QPainter painter(&display);
         painter.setRenderHint(QPainter::Antialiasing);
 
@@ -3451,7 +3453,13 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
     if (m_hasHistogramPointer)
         updateHistogramPointer(m_histogramPointer);
 
-    if (m_motionTrackActive) {
+    if (isManualJogging()) {
+        setTrackingPausedForJog(true);
+    } else if (m_trackingPausedForJog && m_cncState == QLatin1String("Idle")) {
+        setTrackingPausedForJog(false);
+    }
+
+    if (m_motionTrackActive && !m_trackingPausedForJog) {
         bool stageMoved = false;
         QPointF stageImageShiftPx(0.0, 0.0);
         if (m_cncState == QLatin1String("Jog") ||
@@ -3558,8 +3566,8 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
     }
 
 #if MICROSCOPE_ENABLE_YOLO
-    // YOLO inference
-    if (m_yoloInferenceActive && m_yoloWorker && m_yoloWorker->isRunning()) {
+    // YOLO inference (paused while jogging so stale tracks/boxes stay disabled until Idle)
+    if (m_yoloInferenceActive && !m_trackingPausedForJog && m_yoloWorker && m_yoloWorker->isRunning()) {
         m_yoloWorker->inferFrame(image, m_yoloConfThreshold);
     }
 #endif
@@ -4529,6 +4537,9 @@ void MainWindow::onYoloConfChanged(double value)
 
 void MainWindow::onDetectionsReady(const std::vector<Detection> &detections)
 {
+    if (m_trackingPausedForJog) {
+        return;
+    }
     m_latestDetections = detections;
     if (m_lblYoloStatus && m_yoloInferenceActive) {
         m_lblYoloStatus->setText(QString("Status: Active (%1 detections)").arg(detections.size()));
@@ -4559,15 +4570,20 @@ void MainWindow::onMotionTrackToggled(bool checked)
 {
     m_motionTrackActive = checked;
     m_motionHasPrevStage = false;
+    m_followMoveInFlight = false;
     stopFollowingTrack();
     if (checked) {
         onMotionTrackConfigChanged();
         m_motionTracker.reset();
         m_latestMotionTracks.clear();
+        m_trackingPausedForJog = isManualJogging();
         log("Moving object tracking started.");
     } else {
         m_motionTracker.reset();
         m_latestMotionTracks.clear();
+        if (!m_yoloInferenceActive) {
+            m_trackingPausedForJog = false;
+        }
         log("Moving object tracking stopped.");
     }
     updateMotionTrackingUi(true);
@@ -4634,6 +4650,7 @@ void MainWindow::stopFollowingTrack(const QString &reason)
 {
     const bool wasFollowing = (m_followedTrackId > 0);
     m_followedTrackId = -1;
+    m_followMoveInFlight = false;
     m_followCooldownUntilSec = 0.0;
     m_followWarned = false;
     if (m_btnStopFollow) {
@@ -4780,6 +4797,7 @@ void MainWindow::updateStageFollowForTracks(const QImage &image)
     }
 
     const int feedrate = m_cncControlPanel->feedrate();
+    m_followMoveInFlight = true;
     m_cncControlPanel->sendRelativeXyJog(dxMm, dyMm, feedrate);
 
     const double travelSec = (feedrate > 0) ? (60.0 * distMm / feedrate) : 0.4;
@@ -4794,6 +4812,50 @@ void MainWindow::updateStageFollowForTracks(const QImage &image)
     }
 }
 
+bool MainWindow::isManualJogging() const
+{
+    if (!m_heldJogKeys.isEmpty() || m_cameraPanning) {
+        return true;
+    }
+    return (m_cncState == QLatin1String("Jog") && !m_followMoveInFlight);
+}
+
+void MainWindow::setTrackingPausedForJog(bool paused)
+{
+    if (m_trackingPausedForJog == paused) {
+        return;
+    }
+    m_trackingPausedForJog = paused;
+
+    if (paused) {
+        m_followMoveInFlight = false;
+        if (m_followedTrackId > 0) {
+            stopFollowingTrack(QStringLiteral("Stage follow stopped: manual jog active."));
+        }
+        m_motionTracker.reset();
+        m_latestMotionTracks.clear();
+        m_motionHasPrevStage = false;
+#if MICROSCOPE_ENABLE_YOLO
+        m_latestDetections.clear();
+        if (m_lblYoloStatus && m_yoloInferenceActive) {
+            m_lblYoloStatus->setText(QStringLiteral("Status: Paused (jogging)"));
+        }
+#endif
+        updateMotionTrackingUi(true);
+        refreshVideoLabel();
+    } else {
+        m_motionTracker.reset();
+        m_latestMotionTracks.clear();
+        m_motionHasPrevStage = false;
+#if MICROSCOPE_ENABLE_YOLO
+        if (m_lblYoloStatus && m_yoloInferenceActive) {
+            m_lblYoloStatus->setText(QStringLiteral("Status: Active"));
+        }
+#endif
+        updateMotionTrackingUi(true);
+    }
+}
+
 void MainWindow::updateMotionTrackingUi(bool force)
 {
     if (!m_lblMotionStatus || !m_motionTracksList) {
@@ -4801,6 +4863,11 @@ void MainWindow::updateMotionTrackingUi(bool force)
     }
     if (!m_motionTrackActive) {
         m_lblMotionStatus->setText(QStringLiteral("Status: Stopped"));
+        m_motionTracksList->clear();
+        return;
+    }
+    if (m_trackingPausedForJog) {
+        m_lblMotionStatus->setText(QStringLiteral("Status: Paused (jogging)"));
         m_motionTracksList->clear();
         return;
     }
@@ -5315,6 +5382,14 @@ void MainWindow::onCncStateUpdated(const QString &state)
     }
     if (!isMoving && !m_pendingLiveMosaicFrames.empty()) {
         flushPendingLiveMosaicFrames(true);
+    }
+    if (state == QLatin1String("Idle")) {
+        m_followMoveInFlight = false;
+        if (m_trackingPausedForJog && m_heldJogKeys.isEmpty() && !m_cameraPanning) {
+            setTrackingPausedForJog(false);
+        }
+    } else if (state == QLatin1String("Jog") && !m_followMoveInFlight) {
+        setTrackingPausedForJog(true);
     }
 }
 
