@@ -222,6 +222,8 @@ private slots:
 private:
   void connectSignals();
   void createCameraConnectionPanel();
+  void createIlluminationContourPanel();
+  void drawIlluminationContourOverlay(QPixmap &display);
   void createTrackingTab(int insertIndex);
   void updateMotionTrackingUi(bool force = false);
   bool isManualJogging() const;
@@ -461,6 +463,22 @@ private:
   QLabel *m_lblMotionStatus = nullptr;
   QLabel *m_lblFollowStatus = nullptr;
   QListWidget *m_motionTracksList = nullptr;
+
+  // False-color illumination contour overlay
+  bool m_illumContourEnabled = false;
+  bool m_illumContourAutoRange = true;
+  bool m_illumContourShowCenter = true;
+  int m_illumContourBands = 10;
+  int m_illumContourOpacity = 65;
+  int m_illumContourBlurRadius = 6;
+  QCheckBox *m_chkIllumContour = nullptr;
+  QComboBox *m_comboIllumRange = nullptr;
+  QSpinBox *m_spinIllumBands = nullptr;
+  QSlider *m_sliderIllumOpacity = nullptr;
+  QLabel *m_lblIllumOpacityVal = nullptr;
+  QCheckBox *m_chkIllumCenter = nullptr;
+  QLabel *m_lblIllumMetrics = nullptr;
+  QAction *m_actionIllumContour = nullptr;
 
   // Python interpreter console
   bool m_pythonInitialized = false;

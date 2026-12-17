@@ -2,7 +2,11 @@
 #include <QApplication>
 #include <QDebug>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStringList>
 
 #include <algorithm>
@@ -94,16 +98,18 @@ void decodeRows(
     const Getter &get,
     int rows,
     int cols,
+    bool isCornersFormat,
     float confThreshold,
     int imageWidth,
     int imageHeight,
+    const QStringList &classNames,
     std::vector<Detection> &detections)
 {
     const float xScale = static_cast<float>(imageWidth) / static_cast<float>(kInputSize);
     const float yScale = static_cast<float>(imageHeight) / static_cast<float>(kInputSize);
 
     for (int i = 0; i < rows; ++i) {
-        if (cols < 6) {
+        if (cols < 5) {
             continue;
         }
 
@@ -112,33 +118,42 @@ void decodeRows(
         float x2 = 0.0f;
         float y2 = 0.0f;
         float score = 0.0f;
+        int classId = -1;
 
-        const bool likelyCorners =
-            (cols == 6) ||
-            ((cols < 20) && (get(i, 2) > get(i, 0)) && (get(i, 3) > get(i, 1)));
-
-        if (likelyCorners) {
+        if (isCornersFormat) {
             x1 = get(i, 0);
             y1 = get(i, 1);
             x2 = get(i, 2);
             y2 = get(i, 3);
             score = toProbability(get(i, 4));
+            if (cols >= 6) {
+                classId = static_cast<int>(std::lround(get(i, 5)));
+            }
         } else {
             const float cx = get(i, 0);
             const float cy = get(i, 1);
             const float bw = get(i, 2);
             const float bh = get(i, 3);
 
-            const bool hasObjectness = (cols >= 6);
+            // Ultralytics YOLOv8/11/26 detection heads output [cx, cy, w, h, cls0, ..., clsK-1]
+            // without a separate objectness channel. Only treat column 4 as objectness if
+            // classNames explicitly indicates a legacy 5+K layout.
+            const bool hasObjectness = (!classNames.isEmpty() && cols == 5 + classNames.size());
             const float objScore = hasObjectness ? toProbability(get(i, 4)) : 1.0f;
             const int classStart = hasObjectness ? 5 : 4;
 
             float bestClassScore = 0.0f;
+            int bestClassId = -1;
             for (int c = classStart; c < cols; ++c) {
-                bestClassScore = std::max(bestClassScore, toProbability(get(i, c)));
+                const float clsScore = toProbability(get(i, c));
+                if (clsScore > bestClassScore) {
+                    bestClassScore = clsScore;
+                    bestClassId = c - classStart;
+                }
             }
 
             score = objScore * bestClassScore;
+            classId = bestClassId;
 
             x1 = cx - bw * 0.5f;
             y1 = cy - bh * 0.5f;
@@ -178,6 +193,10 @@ void decodeRows(
         det.w = std::max(0, static_cast<int>(std::round(x2 - x1)));
         det.h = std::max(0, static_cast<int>(std::round(y2 - y1)));
         det.conf = score;
+        det.classId = classId;
+        if (classId >= 0 && classId < classNames.size()) {
+            det.className = classNames[classId];
+        }
         if (det.w > 0 && det.h > 0) {
             detections.push_back(det);
         }
@@ -191,47 +210,51 @@ void parseOutputTensor(
     float confThreshold,
     int imageWidth,
     int imageHeight,
+    const QStringList &classNames,
     std::vector<Detection> &detections)
 {
     if (!data || elementCount == 0) {
         return;
     }
 
-    if (dims.nbDims == 3 && dims.d[0] == 1 && dims.d[1] >= 6 && dims.d[2] > 0) {
+    if (dims.nbDims == 3 && dims.d[0] == 1 && dims.d[1] > 0 && dims.d[2] > 0) {
         const int d1 = dims.d[1];
         const int d2 = dims.d[2];
 
-        // Common Ultralytics TensorRT output is [1, C, N] (channels-first),
-        // where C is small (e.g. 84) and N is large (e.g. 8400).
-        if (d2 > d1 && d1 <= 512) {
+        // Standard Ultralytics detection output is [1, 4+K, N] (channels-first),
+        // e.g. [1, 8, 8400] for 4 classes or [1, 84, 8400] for COCO.
+        if (d2 > d1 && d1 >= 5 && d1 <= 512) {
             const int cols = d1;
             const int rows = d2;
             auto get = [data, rows](int r, int c) -> float {
                 return data[static_cast<size_t>(c) * static_cast<size_t>(rows) + static_cast<size_t>(r)];
             };
-            decodeRows(get, rows, cols, confThreshold, imageWidth, imageHeight, detections);
+            decodeRows(get, rows, cols, /*isCornersFormat=*/false, confThreshold, imageWidth, imageHeight, classNames, detections);
             return;
         }
 
-        // Fallback: treat as [1, N, C].
-        if (d2 >= 6) {
+        // End-to-end / NMS-baked output is [1, N, 6] ([x1, y1, x2, y2, score, class_id]),
+        // or rows-first [1, N, C].
+        if (d2 >= 5) {
             const int rows = d1;
             const int cols = d2;
+            const bool isCorners = (cols == 6);
             auto get = [data, cols](int r, int c) -> float {
                 return data[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c)];
             };
-            decodeRows(get, rows, cols, confThreshold, imageWidth, imageHeight, detections);
+            decodeRows(get, rows, cols, isCorners, confThreshold, imageWidth, imageHeight, classNames, detections);
             return;
         }
     }
 
-    if (dims.nbDims == 2 && dims.d[0] > 0 && dims.d[1] >= 6) {
+    if (dims.nbDims == 2 && dims.d[0] > 0 && dims.d[1] >= 5) {
         const int rows = dims.d[0];
         const int cols = dims.d[1];
+        const bool isCorners = (cols == 6);
         auto get = [data, cols](int r, int c) -> float {
             return data[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c)];
         };
-        decodeRows(get, rows, cols, confThreshold, imageWidth, imageHeight, detections);
+        decodeRows(get, rows, cols, isCorners, confThreshold, imageWidth, imageHeight, classNames, detections);
         return;
     }
 
@@ -241,8 +264,31 @@ void parseOutputTensor(
         auto get = [data, cols](int r, int c) -> float {
             return data[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c)];
         };
-        decodeRows(get, rows, cols, confThreshold, imageWidth, imageHeight, detections);
+        decodeRows(get, rows, cols, /*isCornersFormat=*/true, confThreshold, imageWidth, imageHeight, classNames, detections);
     }
+}
+
+QStringList loadClassNamesNextToModel(const QString &modelPath)
+{
+    QStringList names;
+    const QString manifestPath = QFileInfo(modelPath).dir().filePath(QStringLiteral("export_manifest.json"));
+    QFile file(manifestPath);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return names;
+    }
+
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject()) {
+        return names;
+    }
+
+    const QJsonArray classes = doc.object().value(QStringLiteral("classes")).toArray();
+    for (const QJsonValue &val : classes) {
+        if (val.isString()) {
+            names.append(val.toString());
+        }
+    }
+    return names;
 }
 }
 
@@ -275,6 +321,7 @@ struct YOLOInferenceWorker::Impl {
 
     QString modelPath;
     QString inputName;
+    QStringList classNames;
     std::vector<IoBuffer> ioBuffers;
     std::vector<float> hostInput;
 };
@@ -294,17 +341,21 @@ QString YOLOInferenceWorker::resolveModelPath() const
 {
     const QString appDir = QApplication::applicationDirPath();
     QStringList tryPaths = {
-        appDir + "/../models/train13/weights/best.engine",
-        appDir + "/../../models/train13/weights/best.engine",
-        appDir + "/models/train13/weights/best.engine",
+        appDir + "/../models/best_yolo26x_640/best.engine",
+        appDir + "/../../models/best_yolo26x_640/best.engine",
+        appDir + "/models/best_yolo26x_640/best.engine",
         appDir + "/../models/best.engine",
         appDir + "/../../models/best.engine",
-        appDir + "/models/best.engine"
+        appDir + "/models/best.engine",
+        appDir + "/../models/train13/weights/best.engine",
+        appDir + "/../../models/train13/weights/best.engine",
+        appDir + "/models/train13/weights/best.engine"
     };
 
     if (appDir.contains("/release") || appDir.contains("/debug")) {
-        tryPaths.prepend(appDir + "/../../../models/train13/weights/best.engine");
-        tryPaths.append(appDir + "/../../../models/best.engine");
+        tryPaths.prepend(appDir + "/../../../models/best.engine");
+        tryPaths.prepend(appDir + "/../../../models/best_yolo26x_640/best.engine");
+        tryPaths.append(appDir + "/../../../models/train13/weights/best.engine");
     }
 
     // When the module is driven by the Python launcher, applicationDirPath() is
@@ -312,8 +363,9 @@ QString YOLOInferenceWorker::resolveModelPath() const
     // CPython install, not even the virtual environment.  The directory the
     // launcher was started from is therefore searched as well.
     const QString projectDir = QDir::currentPath();
-    tryPaths << projectDir + "/models/train13/weights/best.engine"
-             << projectDir + "/models/best.engine";
+    tryPaths << projectDir + "/models/best_yolo26x_640/best.engine"
+             << projectDir + "/models/best.engine"
+             << projectDir + "/models/train13/weights/best.engine";
 
     for (const QString &path : tryPaths) {
         if (QFileInfo::exists(path)) {
@@ -330,8 +382,13 @@ void YOLOInferenceWorker::start()
 
     m_impl->modelPath = resolveModelPath();
     if (m_impl->modelPath.isEmpty()) {
-        emit errorOccurred("Could not find models/train13/weights/best.engine");
+        emit errorOccurred("Could not find YOLO TensorRT engine (models/best_yolo26x_640/best.engine or models/best.engine)");
         return;
+    }
+
+    m_impl->classNames = loadClassNamesNextToModel(m_impl->modelPath);
+    if (!m_impl->classNames.isEmpty()) {
+        qDebug() << "YOLO loaded class names:" << m_impl->classNames;
     }
 
     qDebug() << "YOLO loading TensorRT engine:" << m_impl->modelPath;
@@ -542,7 +599,11 @@ void YOLOInferenceWorker::inferFrame(const QImage &frame, float confThreshold)
     QStringList matches;
     matches.reserve(static_cast<qsizetype>(detections.size()));
     for (const Detection &det : detections) {
-        matches.append(QString("[x=%1 y=%2 w=%3 h=%4 conf=%5]")
+        const QString clsLabel = !det.className.isEmpty()
+            ? det.className
+            : (det.classId >= 0 ? QString::number(det.classId) : QStringLiteral("?"));
+        matches.append(QString("[cls=%1 x=%2 y=%3 w=%4 h=%5 conf=%6]")
+                           .arg(clsLabel)
                            .arg(det.x)
                            .arg(det.y)
                            .arg(det.w)
@@ -660,6 +721,7 @@ std::vector<Detection> YOLOInferenceWorker::runInference(const QImage &frame, fl
             confThreshold,
             frame.width(),
             frame.height(),
+            m_impl->classNames,
             detections);
     }
 
@@ -710,6 +772,10 @@ void YOLOInferenceWorker::applyNms(std::vector<Detection> &detections, float iou
 
         for (size_t j = i + 1; j < detections.size(); ++j) {
             if (removed[j]) {
+                continue;
+            }
+            if (detections[i].classId >= 0 && detections[j].classId >= 0
+                && detections[i].classId != detections[j].classId) {
                 continue;
             }
             if (intersectionOverUnion(detections[i], detections[j]) > iouThreshold) {

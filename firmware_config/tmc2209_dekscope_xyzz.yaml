@@ -84,7 +84,7 @@ axes:
   y: 
     steps_per_mm: 1600.000000
     max_rate_mm_per_min: 1000.000000
-    acceleration_mm_per_sec2: 8.000000
+    acceleration_mm_per_sec2: 4.000000
     max_travel_mm: 145.000000
     soft_limits: true
     homing: 
@@ -118,8 +118,8 @@ axes:
         toff_disable: 0
         toff_stealthchop: 5
         use_enable: false
-        run_mode: StealthChop
-        homing_mode: StealthChop
+        run_mode: CoolStep
+        homing_mode: CoolStep
         stallguard: 0
         stallguard_debug: false
         toff_coolstep: 3

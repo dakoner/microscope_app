@@ -58,8 +58,8 @@ MosaicPanel::MosaicPanel(double stageWidthMm, double stageHeightMm,
 
     // Tiles are allocated lazily in updateMosaic() when the camera first writes to them.
 
-    // Default target overlay: 15 mm diameter circle centered at (48, 48) mm.
-    setStageCircles({std::make_tuple(49.8, 46.8, 7.5)});
+    // Default target overlay: 15 mm diameter circle centered at (45.52, 42.75) mm.
+    setStageCircles({std::make_tuple(45.52, 42.75, 7.5)});
 
     connect(m_displayWidget, &MosaicWidget::clicked, this, &MosaicPanel::onMosaicClicked);
     connect(m_displayWidget, &MosaicWidget::selectionsChanged, this, &MosaicPanel::onSelectionsChanged);

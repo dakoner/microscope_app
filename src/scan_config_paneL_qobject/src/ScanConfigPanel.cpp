@@ -59,7 +59,7 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     auto *styleLayout = new QHBoxLayout;
     m_radioLeftRight = new QRadioButton("Left-Right");
     m_radioSerpentine = new QRadioButton("Serpentine");
-    m_radioSerpentine->setChecked(true);
+    m_radioLeftRight->setChecked(true);
     auto *styleGroup = new QButtonGroup(this);
     styleGroup->addButton(m_radioLeftRight);
     styleGroup->addButton(m_radioSerpentine);
@@ -70,7 +70,8 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     // Homing
     m_homeXCheckbox = new QCheckBox("Home X before each row");
     m_homeYCheckbox = new QCheckBox("Home Y before each row");
-    m_homeXCheckbox->setChecked(true);
+    m_homeXCheckbox->setChecked(false);
+    m_homeYCheckbox->setChecked(false);
     layout->addWidget(m_homeXCheckbox);
     layout->addWidget(m_homeYCheckbox);
 

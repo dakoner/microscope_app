@@ -742,6 +742,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_triggerBg->setId(m_rbHardware, 2);
     m_intensityChart->hide();
     createCameraConnectionPanel();
+    createIlluminationContourPanel();
 
     // Status bar labels (added at runtime)
     m_cursorCoordsLabel = new QLabel("Cursor: --");
@@ -1411,6 +1412,373 @@ void MainWindow::onReconnectCameraClicked()
     }
     syncCameraConnectionFromUi();
     onStartClicked();
+}
+
+void MainWindow::createIlluminationContourPanel()
+{
+    if (ui->menuView) {
+        m_actionIllumContour = ui->menuView->addAction(QStringLiteral("Illumination Contour Overlay"));
+        m_actionIllumContour->setCheckable(true);
+        m_actionIllumContour->setChecked(false);
+    }
+
+    if (!ui->histogramLayout) {
+        return;
+    }
+
+    auto *group = new QGroupBox(QStringLiteral("Field Lighting Contour"), ui->histogramPage);
+    auto *form = new QFormLayout(group);
+    form->setContentsMargins(8, 8, 8, 8);
+    form->setSpacing(6);
+
+    m_chkIllumContour = new QCheckBox(QStringLiteral("Enable False-Color Contour Overlay"), group);
+    m_chkIllumContour->setToolTip(
+        QStringLiteral("Overlays smoothed iso-brightness contour bands on the camera view to align even field illumination."));
+    form->addRow(m_chkIllumContour);
+
+    m_comboIllumRange = new QComboBox(group);
+    m_comboIllumRange->addItem(QStringLiteral("Auto (Min–Max)"), true);
+    m_comboIllumRange->addItem(QStringLiteral("Absolute (0–255)"), false);
+    m_comboIllumRange->setToolTip(
+        QStringLiteral("Auto stretches the full color scale across the current min–max range so subtle gradients stand out."));
+    form->addRow(QStringLiteral("Scale:"), m_comboIllumRange);
+
+    m_spinIllumBands = new QSpinBox(group);
+    m_spinIllumBands->setRange(4, 25);
+    m_spinIllumBands->setValue(m_illumContourBands);
+    m_spinIllumBands->setToolTip(QStringLiteral("Number of stepped iso-contour brightness bands."));
+    form->addRow(QStringLiteral("Bands:"), m_spinIllumBands);
+
+    auto *opacityRow = new QHBoxLayout();
+    m_sliderIllumOpacity = new QSlider(Qt::Horizontal, group);
+    m_sliderIllumOpacity->setRange(10, 100);
+    m_sliderIllumOpacity->setValue(m_illumContourOpacity);
+    m_lblIllumOpacityVal = new QLabel(QString("%1%").arg(m_illumContourOpacity), group);
+    m_lblIllumOpacityVal->setMinimumWidth(34);
+    opacityRow->addWidget(m_sliderIllumOpacity, 1);
+    opacityRow->addWidget(m_lblIllumOpacityVal);
+    form->addRow(QStringLiteral("Opacity:"), opacityRow);
+
+    m_chkIllumCenter = new QCheckBox(QStringLiteral("Show Center && Peak Crosshair"), group);
+    m_chkIllumCenter->setChecked(m_illumContourShowCenter);
+    form->addRow(m_chkIllumCenter);
+
+    m_lblIllumMetrics = new QLabel(QStringLiteral("Uniformity: --"), group);
+    m_lblIllumMetrics->setWordWrap(true);
+    m_lblIllumMetrics->setStyleSheet(QStringLiteral("QLabel { font-family: monospace; font-size: 11px; }"));
+    form->addRow(m_lblIllumMetrics);
+
+    ui->histogramLayout->addWidget(group);
+
+    auto setContourEnabled = [this](bool enabled) {
+        m_illumContourEnabled = enabled;
+        if (m_chkIllumContour && m_chkIllumContour->isChecked() != enabled) {
+            QSignalBlocker b(m_chkIllumContour);
+            m_chkIllumContour->setChecked(enabled);
+        }
+        if (m_actionIllumContour && m_actionIllumContour->isChecked() != enabled) {
+            QSignalBlocker b(m_actionIllumContour);
+            m_actionIllumContour->setChecked(enabled);
+        }
+        if (!enabled && m_lblIllumMetrics) {
+            m_lblIllumMetrics->setText(QStringLiteral("Uniformity: --"));
+        }
+        refreshVideoLabel();
+    };
+
+    connect(m_chkIllumContour, &QCheckBox::toggled, this, setContourEnabled);
+    if (m_actionIllumContour) {
+        connect(m_actionIllumContour, &QAction::toggled, this, setContourEnabled);
+    }
+    connect(m_comboIllumRange, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        m_illumContourAutoRange = m_comboIllumRange->currentData().toBool();
+        if (m_illumContourEnabled) refreshVideoLabel();
+    });
+    connect(m_spinIllumBands, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int val) {
+        m_illumContourBands = val;
+        if (m_illumContourEnabled) refreshVideoLabel();
+    });
+    connect(m_sliderIllumOpacity, &QSlider::valueChanged, this, [this](int val) {
+        m_illumContourOpacity = val;
+        if (m_lblIllumOpacityVal) m_lblIllumOpacityVal->setText(QString("%1%").arg(val));
+        if (m_illumContourEnabled) refreshVideoLabel();
+    });
+    connect(m_chkIllumCenter, &QCheckBox::toggled, this, [this](bool checked) {
+        m_illumContourShowCenter = checked;
+        if (m_illumContourEnabled) refreshVideoLabel();
+    });
+}
+
+namespace {
+QRgb falseColorTurbo(float t)
+{
+    t = std::clamp(t, 0.0f, 1.0f);
+    // Compact 7-stop Turbo-like false-color LUT (deep blue -> cyan -> green -> yellow -> orange -> red)
+    static constexpr float kStops[7][3] = {
+        { 48.0f,  18.0f,  59.0f},  // 0.000
+        { 40.0f, 110.0f, 235.0f},  // 0.167
+        { 25.0f, 200.0f, 220.0f},  // 0.333
+        { 80.0f, 225.0f,  90.0f},  // 0.500
+        {235.0f, 220.0f,  45.0f},  // 0.667
+        {248.0f, 125.0f,  30.0f},  // 0.833
+        {185.0f,  25.0f,  25.0f},  // 1.000
+    };
+    const float scaled = t * 6.0f;
+    const int idx = std::min(5, static_cast<int>(scaled));
+    const float frac = scaled - static_cast<float>(idx);
+    const int r = static_cast<int>(std::lround(kStops[idx][0] + frac * (kStops[idx + 1][0] - kStops[idx][0])));
+    const int g = static_cast<int>(std::lround(kStops[idx][1] + frac * (kStops[idx + 1][1] - kStops[idx][1])));
+    const int b = static_cast<int>(std::lround(kStops[idx][2] + frac * (kStops[idx + 1][2] - kStops[idx][2])));
+    return qRgba(r, g, b, 255);
+}
+
+void boxBlurSeparable(std::vector<float> &buf, std::vector<float> &tmp, int w, int h, int radius)
+{
+    if (radius <= 0 || w <= 1 || h <= 1) return;
+    const int win = 2 * radius + 1;
+    const float invWin = 1.0f / static_cast<float>(win);
+
+    // Horizontal pass
+    for (int y = 0; y < h; ++y) {
+        const float *src = buf.data() + static_cast<size_t>(y) * w;
+        float *dst = tmp.data() + static_cast<size_t>(y) * w;
+        float sum = src[0] * static_cast<float>(radius + 1);
+        for (int x = 1; x <= radius; ++x) {
+            sum += src[std::min(x, w - 1)];
+        }
+        for (int x = 0; x < w; ++x) {
+            dst[x] = sum * invWin;
+            const int addIdx = std::min(x + radius + 1, w - 1);
+            const int remIdx = std::max(x - radius, 0);
+            sum += src[addIdx] - src[remIdx];
+        }
+    }
+
+    // Vertical pass
+    for (int x = 0; x < w; ++x) {
+        float sum = tmp[static_cast<size_t>(x)] * static_cast<float>(radius + 1);
+        for (int y = 1; y <= radius; ++y) {
+            sum += tmp[static_cast<size_t>(std::min(y, h - 1)) * w + x];
+        }
+        for (int y = 0; y < h; ++y) {
+            buf[static_cast<size_t>(y) * w + x] = sum * invWin;
+            const int addIdx = std::min(y + radius + 1, h - 1);
+            const int remIdx = std::max(y - radius, 0);
+            sum += tmp[static_cast<size_t>(addIdx) * w + x] - tmp[static_cast<size_t>(remIdx) * w + x];
+        }
+    }
+}
+} // namespace
+
+void MainWindow::drawIlluminationContourOverlay(QPixmap &display)
+{
+    if (m_currentImage.isNull() || display.isNull()) {
+        return;
+    }
+
+    // Downsample to a fast working grid preserving aspect ratio
+    const int gridW = std::min(240, std::max(32, m_currentImage.width()));
+    const int gridH = std::max(24, static_cast<int>(std::lround(
+        static_cast<double>(gridW) * m_currentImage.height() / std::max(1, m_currentImage.width()))));
+
+    QImage gray = m_currentImage
+                      .scaled(gridW, gridH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                      .convertToFormat(QImage::Format_Grayscale8);
+    if (gray.isNull()) {
+        return;
+    }
+
+    std::vector<float> field(static_cast<size_t>(gridW) * gridH, 0.0f);
+    for (int y = 0; y < gridH; ++y) {
+        const uchar *row = gray.constScanLine(y);
+        float *dst = field.data() + static_cast<size_t>(y) * gridW;
+        for (int x = 0; x < gridW; ++x) {
+            dst[x] = static_cast<float>(row[x]);
+        }
+    }
+
+    // Two-pass separable box blur approximates a smooth Gaussian illumination field
+    std::vector<float> tmp(field.size(), 0.0f);
+    const int radius = std::clamp(m_illumContourBlurRadius, 1, std::min(gridW, gridH) / 4);
+    boxBlurSeparable(field, tmp, gridW, gridH, radius);
+    boxBlurSeparable(field, tmp, gridW, gridH, radius);
+
+    // Compute field uniformity stats
+    float minVal = 255.0f;
+    float maxVal = 0.0f;
+    double sumAll = 0.0;
+    double sumLeft = 0.0, sumRight = 0.0;
+    double sumTop = 0.0, sumBottom = 0.0;
+    int cntLeft = 0, cntRight = 0, cntTop = 0, cntBottom = 0;
+    const int halfW = gridW / 2;
+    const int halfH = gridH / 2;
+
+    for (int y = 0; y < gridH; ++y) {
+        const float *row = field.data() + static_cast<size_t>(y) * gridW;
+        for (int x = 0; x < gridW; ++x) {
+            const float v = row[x];
+            if (v < minVal) minVal = v;
+            if (v > maxVal) maxVal = v;
+            sumAll += v;
+            if (x < halfW) { sumLeft += v; ++cntLeft; } else { sumRight += v; ++cntRight; }
+            if (y < halfH) { sumTop += v; ++cntTop; } else { sumBottom += v; ++cntBottom; }
+        }
+    }
+
+    const double meanAll = sumAll / std::max<size_t>(1, field.size());
+    const double meanLeft = sumLeft / std::max(1, cntLeft);
+    const double meanRight = sumRight / std::max(1, cntRight);
+    const double meanTop = sumTop / std::max(1, cntTop);
+    const double meanBottom = sumBottom / std::max(1, cntBottom);
+
+    const float uniformityPct = (maxVal > 1e-3f) ? (100.0f * minVal / maxVal) : 0.0f;
+    const double lrTiltPct = (meanAll > 1e-3) ? (100.0 * (meanRight - meanLeft) / meanAll) : 0.0;
+    const double tbTiltPct = (meanAll > 1e-3) ? (100.0 * (meanBottom - meanTop) / meanAll) : 0.0;
+    const bool clipped = (maxVal >= 250.0f);
+
+    // Stable illumination peak centroid using top 5% of dynamic range
+    const float peakThresh = minVal + 0.95f * std::max(1.0f, maxVal - minVal);
+    double peakSumW = 0.0, peakSumX = 0.0, peakSumY = 0.0;
+    for (int y = 0; y < gridH; ++y) {
+        const float *row = field.data() + static_cast<size_t>(y) * gridW;
+        for (int x = 0; x < gridW; ++x) {
+            if (row[x] >= peakThresh) {
+                const double w = static_cast<double>(row[x] - peakThresh) + 0.1;
+                peakSumW += w;
+                peakSumX += w * (static_cast<double>(x) + 0.5);
+                peakSumY += w * (static_cast<double>(y) + 0.5);
+            }
+        }
+    }
+    const double peakNormX = (peakSumW > 0.0) ? (peakSumX / peakSumW) / gridW : 0.5;
+    const double peakNormY = (peakSumW > 0.0) ? (peakSumY / peakSumW) / gridH : 0.5;
+
+    // Render stepped false-color iso-contour image
+    const float lo = m_illumContourAutoRange ? minVal : 0.0f;
+    const float hi = m_illumContourAutoRange ? std::max(minVal + 1.0f, maxVal) : 255.0f;
+    const float invSpan = 1.0f / (hi - lo);
+    const int bands = std::clamp(m_illumContourBands, 4, 25);
+
+    std::vector<int> bandIdx(field.size(), 0);
+    for (size_t i = 0; i < field.size(); ++i) {
+        const float t = std::clamp((field[i] - lo) * invSpan, 0.0f, 1.0f);
+        bandIdx[i] = std::min(bands - 1, static_cast<int>(t * bands));
+    }
+
+    QImage contourImg(gridW, gridH, QImage::Format_ARGB32);
+    for (int y = 0; y < gridH; ++y) {
+        QRgb *dst = reinterpret_cast<QRgb *>(contourImg.scanLine(y));
+        const float *fRow = field.data() + static_cast<size_t>(y) * gridW;
+        const int *bRow = bandIdx.data() + static_cast<size_t>(y) * gridW;
+        const int *bNext = (y + 1 < gridH) ? (bandIdx.data() + static_cast<size_t>(y + 1) * gridW) : bRow;
+        for (int x = 0; x < gridW; ++x) {
+            const int b = bRow[x];
+            const bool isBoundary = ((x + 1 < gridW) && bRow[x + 1] != b) || (bNext[x] != b);
+            if (isBoundary) {
+                dst[x] = qRgba(18, 18, 18, 255);
+            } else if (fRow[x] >= 250.0f) {
+                dst[x] = qRgba(255, 0, 255, 255); // Highlight clipped saturation
+            } else {
+                const float tBand = (static_cast<float>(b) + 0.5f) / static_cast<float>(bands);
+                dst[x] = falseColorTurbo(tBand);
+            }
+        }
+    }
+
+    QPainter painter(&display);
+    painter.setRenderHint(QPainter::Antialiasing);
+
+    // Blend contour heatmap over the camera image
+    painter.save();
+    painter.setOpacity(std::clamp(m_illumContourOpacity, 10, 100) / 100.0);
+    painter.drawImage(display.rect(), contourImg);
+    painter.restore();
+
+    const int W = display.width();
+    const int H = display.height();
+
+    // Draw optical center crosshair + illumination peak marker
+    if (m_illumContourShowCenter) {
+        const QPointF centerPt(W * 0.5, H * 0.5);
+        const QPointF peakPt(peakNormX * W, peakNormY * H);
+
+        // Optical center crosshair (white with dark outline)
+        painter.setPen(QPen(QColor(0, 0, 0, 200), 3.0));
+        painter.drawLine(QPointF(centerPt.x() - 14.0, centerPt.y()), QPointF(centerPt.x() + 14.0, centerPt.y()));
+        painter.drawLine(QPointF(centerPt.x(), centerPt.y() - 14.0), QPointF(centerPt.x(), centerPt.y() + 14.0));
+        painter.setPen(QPen(QColor(255, 255, 255, 240), 1.5));
+        painter.drawLine(QPointF(centerPt.x() - 14.0, centerPt.y()), QPointF(centerPt.x() + 14.0, centerPt.y()));
+        painter.drawLine(QPointF(centerPt.x(), centerPt.y() - 14.0), QPointF(centerPt.x(), centerPt.y() + 14.0));
+
+        // Vector from center to illumination peak
+        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.8, Qt::DashLine));
+        painter.drawLine(centerPt, peakPt);
+
+        // Peak marker
+        painter.setPen(QPen(QColor(0, 0, 0, 220), 3.5));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(peakPt, 8.0, 8.0);
+        painter.setPen(QPen(QColor(0, 255, 255, 255), 1.8));
+        painter.drawEllipse(peakPt, 8.0, 8.0);
+    }
+
+    // Compact vertical colorbar on the right edge
+    const int barW = 14;
+    const int barH = std::clamp(H / 3, 90, 220);
+    const int barX = W - barW - 14;
+    const int barY = (H - barH) / 2;
+    QImage barImg(1, barH, QImage::Format_ARGB32);
+    for (int y = 0; y < barH; ++y) {
+        const float t = 1.0f - static_cast<float>(y) / static_cast<float>(std::max(1, barH - 1));
+        const int b = std::min(bands - 1, static_cast<int>(t * bands));
+        const float tBand = (static_cast<float>(b) + 0.5f) / static_cast<float>(bands);
+        *reinterpret_cast<QRgb *>(barImg.scanLine(y)) = falseColorTurbo(tBand);
+    }
+    painter.fillRect(barX - 4, barY - 18, barW + 10, barH + 36, QColor(0, 0, 0, 150));
+    painter.drawImage(QRect(barX, barY, barW, barH), barImg);
+    painter.setPen(QColor(230, 230, 230));
+    painter.drawRect(barX, barY, barW, barH);
+    QFont barFont = painter.font();
+    barFont.setPointSize(8);
+    barFont.setBold(true);
+    painter.setFont(barFont);
+    painter.drawText(QRect(barX - 10, barY - 16, barW + 20, 14), Qt::AlignCenter, QString::number(static_cast<int>(std::lround(hi))));
+    painter.drawText(QRect(barX - 10, barY + barH + 2, barW + 20, 14), Qt::AlignCenter, QString::number(static_cast<int>(std::lround(lo))));
+
+    // Top-left uniformity HUD pill
+    const QString hudLine = QString("Uniformity: %1% | Range: %2–%3 | L/R: %4% | T/B: %5%%6")
+        .arg(uniformityPct, 0, 'f', 1)
+        .arg(static_cast<int>(std::lround(minVal)))
+        .arg(static_cast<int>(std::lround(maxVal)))
+        .arg(lrTiltPct >= 0.0 ? QString("+%1").arg(lrTiltPct, 0, 'f', 1) : QString::number(lrTiltPct, 'f', 1))
+        .arg(tbTiltPct >= 0.0 ? QString("+%1").arg(tbTiltPct, 0, 'f', 1) : QString::number(tbTiltPct, 'f', 1))
+        .arg(clipped ? QStringLiteral("  [CLIPPED]") : QString());
+
+    QFont hudFont = painter.font();
+    hudFont.setPointSize(9);
+    hudFont.setBold(true);
+    painter.setFont(hudFont);
+    const QRect hudRect = painter.fontMetrics().boundingRect(hudLine).adjusted(-8, -4, 8, 4);
+    painter.fillRect(10, 10, hudRect.width(), hudRect.height(), QColor(0, 0, 0, 175));
+    painter.setPen(clipped ? QColor(255, 90, 255) : QColor(240, 240, 240));
+    painter.drawText(18, 10 + hudRect.height() - 6, hudLine);
+    painter.end();
+
+    if (m_lblIllumMetrics) {
+        const double offX = (peakNormX - 0.5) * 100.0;
+        const double offY = (peakNormY - 0.5) * 100.0;
+        m_lblIllumMetrics->setText(
+            QString("Uniformity (min/max): %1%\nRange: %2–%3 (mean %4)%5\nL/R tilt: %6% | T/B tilt: %7%\nPeak offset: (%8%, %9%)")
+                .arg(uniformityPct, 0, 'f', 1)
+                .arg(static_cast<int>(std::lround(minVal)))
+                .arg(static_cast<int>(std::lround(maxVal)))
+                .arg(static_cast<int>(std::lround(meanAll)))
+                .arg(clipped ? QStringLiteral(" [CLIPPED]") : QString())
+                .arg(lrTiltPct >= 0.0 ? QString("+%1").arg(lrTiltPct, 0, 'f', 1) : QString::number(lrTiltPct, 'f', 1))
+                .arg(tbTiltPct >= 0.0 ? QString("+%1").arg(tbTiltPct, 0, 'f', 1) : QString::number(tbTiltPct, 'f', 1))
+                .arg(offX >= 0.0 ? QString("+%1").arg(offX, 0, 'f', 1) : QString::number(offX, 'f', 1))
+                .arg(offY >= 0.0 ? QString("+%1").arg(offY, 0, 'f', 1) : QString::number(offY, 'f', 1)));
+    }
 }
 
 void MainWindow::createTrackingTab(int insertIndex)
@@ -2209,9 +2577,9 @@ bool MainWindow::handleJogKeyEvent(QKeyEvent *event, bool pressed)
         case Qt::Key_Right:
         case Qt::Key_D:        m_cncControlPanel->moveRight();   return true;
         case Qt::Key_Up:
-        case Qt::Key_W:        m_cncControlPanel->moveForward(); return true;
+        case Qt::Key_W:        m_cncControlPanel->moveBack();    return true;
         case Qt::Key_Down:
-        case Qt::Key_S:        m_cncControlPanel->moveBack();    return true;
+        case Qt::Key_S:        m_cncControlPanel->moveForward(); return true;
         case Qt::Key_PageUp:
         case Qt::Key_E:        m_cncControlPanel->moveUp();      return true;
         case Qt::Key_PageDown:
@@ -2253,8 +2621,8 @@ void MainWindow::updateKeyboardJog()
     int dz = 0;
     if (m_heldJogKeys.contains(Qt::Key_Right) || m_heldJogKeys.contains(Qt::Key_D)) ++dx;
     if (m_heldJogKeys.contains(Qt::Key_Left)  || m_heldJogKeys.contains(Qt::Key_A)) --dx;
-    if (m_heldJogKeys.contains(Qt::Key_Up)    || m_heldJogKeys.contains(Qt::Key_W)) ++dy;
-    if (m_heldJogKeys.contains(Qt::Key_Down)  || m_heldJogKeys.contains(Qt::Key_S)) --dy;
+    if (m_heldJogKeys.contains(Qt::Key_Up)    || m_heldJogKeys.contains(Qt::Key_W)) --dy;
+    if (m_heldJogKeys.contains(Qt::Key_Down)  || m_heldJogKeys.contains(Qt::Key_S)) ++dy;
     if (m_heldJogKeys.contains(Qt::Key_PageUp)   || m_heldJogKeys.contains(Qt::Key_E)) ++dz;
     if (m_heldJogKeys.contains(Qt::Key_PageDown) || m_heldJogKeys.contains(Qt::Key_Q)) --dz;
 
@@ -2419,9 +2787,14 @@ void MainWindow::refreshVideoLabel()
                    m_cameraPanCurrent.y() - m_cameraPanStart.y()) >= 3.0;
     const bool showFeedbackPanEarly = !showActivePanEarly && m_cameraPanFeedbackExpireMs > 0 &&
         QDateTime::currentMSecsSinceEpoch() < m_cameraPanFeedbackExpireMs;
-    const bool needOverlayCopy = needRulerOverlay || needYoloOverlay || needMotionOverlay ||
-                                 showActivePanEarly || showFeedbackPanEarly;
+    const bool needOverlayCopy = m_illumContourEnabled || needRulerOverlay || needYoloOverlay ||
+                                 needMotionOverlay || showActivePanEarly || showFeedbackPanEarly;
     QPixmap display = needOverlayCopy ? m_currentPixmap.copy() : m_currentPixmap;
+
+    // Draw false-color illumination contour overlay first so other overlays stay crisp on top
+    if (m_illumContourEnabled) {
+        drawIlluminationContourOverlay(display);
+    }
 
     // Draw ruler if active
     if (m_rulerActive && m_hasRulerStart) {
@@ -2442,18 +2815,31 @@ void MainWindow::refreshVideoLabel()
     if (m_yoloInferenceActive && !m_trackingPausedForJog && !m_latestDetections.empty()) {
         QPainter painter(&display);
         for (const Detection &det : m_latestDetections) {
-            // Draw bounding box in green
-            QPen pen(QColor(0, 255, 0), 2);
+            QColor boxColor(0, 255, 0);
+            switch (det.classId) {
+            case 0: boxColor = QColor(0, 255, 0); break;     // tardigrade
+            case 1: boxColor = QColor(255, 220, 0); break;   // tardigrade egg
+            case 2: boxColor = QColor(0, 210, 255); break;   // rotifer
+            case 3: boxColor = QColor(255, 165, 0); break;   // floc
+            default: break;
+            }
+
+            // Draw bounding box
+            QPen pen(boxColor, 2);
             painter.setPen(pen);
             painter.drawRect(det.x, det.y, det.w, det.h);
 
-            // Draw confidence score
+            // Draw class label and confidence score
             QFont font = painter.font();
             font.setPointSize(8);
             painter.setFont(font);
-            QString label = QString::number(det.conf, 'f', 2);
+            const QString label = !det.className.isEmpty()
+                ? QString("%1 %2").arg(det.className).arg(det.conf, 0, 'f', 2)
+                : QString::number(det.conf, 'f', 2);
             QRect textRect = painter.fontMetrics().boundingRect(label);
-            painter.fillRect(det.x, det.y - textRect.height() - 2, textRect.width() + 4, textRect.height() + 2, QColor(0, 255, 0, 150));
+            QColor bgColor = boxColor;
+            bgColor.setAlpha(180);
+            painter.fillRect(det.x, det.y - textRect.height() - 2, textRect.width() + 4, textRect.height() + 2, bgColor);
             painter.setPen(QColor(0, 0, 0));
             painter.drawText(det.x + 2, det.y - 2, label);
         }
@@ -3235,8 +3621,8 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
         return mcpJsonResult(false, QString("Scan region must stay inside the %1 x %2 mm stage area.")
                                         .arg(stageW).arg(stageH));
 
-    const bool useSerpentine = serpentine.value_or(m_scanPanel ? m_scanPanel->scanSerpentine() : true);
-    const bool useHomeX = homeX.value_or(m_scanPanel ? m_scanPanel->scanHomeX() : true);
+    const bool useSerpentine = serpentine.value_or(m_scanPanel ? m_scanPanel->scanSerpentine() : false);
+    const bool useHomeX = homeX.value_or(m_scanPanel ? m_scanPanel->scanHomeX() : false);
     const bool useHomeY = homeY.value_or(m_scanPanel ? m_scanPanel->scanHomeY() : false);
 
     const QVector<QRectF> areas{QRectF(xMin, yMin, xMax - xMin, yMax - yMin)};
@@ -5661,16 +6047,24 @@ void MainWindow::scanNextRow()
             if (m_scanHomeX)
                 m_cncControlPanel->sendCommand("$HX");
 
+            // Move X first to the target column, then Y (no diagonal moves).
             m_cncControlPanel->sendCommand(
-                QString("G1 X%1 Y%2 F%3")
+                QString("G1 X%1 F%2")
                     .arg(xTarget, 0, 'f', 3)
+                    .arg(travelFeedrate));
+            m_cncControlPanel->sendCommand(
+                QString("G1 Y%1 F%2")
                     .arg(colStartY, 0, 'f', 3)
                     .arg(travelFeedrate));
             m_scanIsFirstStrip = false;
         } else if (m_scanIsFirstStrip || !m_scanSerpentine) {
+            // Move X first to the target column, then Y (no diagonal moves).
             m_cncControlPanel->sendCommand(
-                QString("G1 X%1 Y%2 F%3")
+                QString("G1 X%1 F%2")
                     .arg(xTarget, 0, 'f', 3)
+                    .arg(travelFeedrate));
+            m_cncControlPanel->sendCommand(
+                QString("G1 Y%1 F%2")
                     .arg(colStartY, 0, 'f', 3)
                     .arg(travelFeedrate));
             m_scanIsFirstStrip = false;
@@ -5684,8 +6078,7 @@ void MainWindow::scanNextRow()
         m_cncControlPanel->sendCommand("G4 P0");
         m_cncControlPanel->sendCommand("__SCAN_ROW_START__");
         m_cncControlPanel->sendCommand(
-            QString("G1 X%1 Y%2 F%3")
-                .arg(xTarget, 0, 'f', 3)
+            QString("G1 Y%1 F%2")
                 .arg(colEndY, 0, 'f', 3)
                 .arg(m_scanFeedrate));
         m_cncControlPanel->sendCommand("G4 P0");

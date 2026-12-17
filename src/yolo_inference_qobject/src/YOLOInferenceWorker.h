@@ -4,12 +4,15 @@
 #include <QObject>
 #include <QImage>
 #include <QMutex>
+#include <QString>
 #include <deque>
 #include <memory>
 
 struct Detection {
-    int x, y, w, h;  // Bounding box (x, y, width, height)
-    float conf;      // Confidence score
+    int x, y, w, h;   // Bounding box (x, y, width, height)
+    float conf;       // Confidence score
+    int classId = -1; // Model class index (-1 if unknown)
+    QString className;
 };
 
 /**

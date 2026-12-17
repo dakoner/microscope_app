@@ -22,8 +22,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run TensorRT YOLO on a video stream and display annotations.")
     parser.add_argument(
         "--engine",
-        default="models/train13/weights/best.engine",
-        help="Path to TensorRT engine file (default: models/train13/weights/best.engine)",
+        default="models/best_yolo26x_640/best.engine",
+        help="Path to TensorRT engine file (default: models/best_yolo26x_640/best.engine)",
     )
     parser.add_argument(
         "--source",
