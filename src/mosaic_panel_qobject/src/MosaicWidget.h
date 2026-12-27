@@ -83,6 +83,7 @@ private:
         RectHandle handle = RectHandle::None;
     };
 
+    double minZoomFactor() const;
     void doZoom(int direction, QPointF center = QPointF());
     void clampPanOffset();
     void updateScrollbars();

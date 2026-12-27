@@ -193,7 +193,8 @@ private slots:
   void onMosaicScanRequested(double xMin, double yMin, double xMax,
                              double yMax);
   void startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
-                 bool serpentine, int feedrate);
+                 bool serpentine, int feedrate,
+                 bool homeXAtStart = false, bool homeYAtStart = false);
   void scanNextRow();
   void onScanRowStartReady();
   void onRowFinished();

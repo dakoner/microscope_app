@@ -34,6 +34,8 @@ public:
 
     QVector<QRectF> scanAreas() const { return m_scanAreas; }
     bool scanSerpentine() const { return m_radioSerpentine->isChecked(); }
+    bool scanHomeXAtStart() const { return m_homeXAtStartCheckbox->isChecked(); }
+    bool scanHomeYAtStart() const { return m_homeYAtStartCheckbox->isChecked(); }
     bool scanHomeX() const { return m_homeXCheckbox->isChecked(); }
     bool scanHomeY() const { return m_homeYCheckbox->isChecked(); }
     int scanFeedrate() const { return m_scanFeedrateInput->value(); }
@@ -43,9 +45,10 @@ public slots:
     void updateProgress(int current, int total);
 
 signals:
-    // areas, homeX, homeY, isSerpentine, scanFeedrate
+    // areas, homeX, homeY, isSerpentine, scanFeedrate, homeXAtStart, homeYAtStart
     void startScanSignal(const QVector<QRectF> &areas, bool homeX, bool homeY,
-                         bool serpentine, int feedrate);
+                         bool serpentine, int feedrate,
+                         bool homeXAtStart, bool homeYAtStart);
     void cancelScanSignal();
     void scanAreaFromWaypointsRequested(const QRectF &areaMm, bool append);
 
@@ -66,6 +69,8 @@ private:
     QLabel *m_lblWaypointRectInfo = nullptr;
     QRadioButton *m_radioSerpentine = nullptr;
     QRadioButton *m_radioLeftRight = nullptr;
+    QCheckBox *m_homeXAtStartCheckbox = nullptr;
+    QCheckBox *m_homeYAtStartCheckbox = nullptr;
     QCheckBox *m_homeXCheckbox = nullptr;
     QCheckBox *m_homeYCheckbox = nullptr;
     QSpinBox *m_scanFeedrateInput = nullptr;

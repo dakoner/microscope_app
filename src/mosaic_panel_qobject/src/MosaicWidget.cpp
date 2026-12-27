@@ -182,13 +182,20 @@ QPointF MosaicWidget::imageToWidgetCoords(const QPointF &imagePos) const
     return (imagePos * m_zoomFactor) + m_panOffset;
 }
 
+double MosaicWidget::minZoomFactor() const
+{
+    if (m_totalWidth <= 0 || m_totalHeight <= 0 || rect().width() <= 0 || rect().height() <= 0)
+        return 1.0;
+    const double scaleW = double(rect().width()) / m_totalWidth;
+    const double scaleH = double(rect().height()) / m_totalHeight;
+    return std::min(scaleW, scaleH);
+}
+
 void MosaicWidget::fitToWindow()
 {
-    if (m_totalWidth == 0 || m_totalHeight == 0) return;
+    if (m_totalWidth <= 0 || m_totalHeight <= 0) return;
 
-    double scaleW = double(rect().width()) / m_totalWidth;
-    double scaleH = double(rect().height()) / m_totalHeight;
-    m_zoomFactor = std::min(scaleW, scaleH);
+    m_zoomFactor = minZoomFactor();
 
     double drawnW = m_totalWidth * m_zoomFactor;
     double drawnH = m_totalHeight * m_zoomFactor;
@@ -256,11 +263,17 @@ void MosaicWidget::updateScrollbars()
 
 void MosaicWidget::doZoom(int direction, QPointF center)
 {
-    if (m_totalWidth == 0) return;
+    if (m_totalWidth <= 0 || m_totalHeight <= 0 || direction == 0) return;
 
-    double increment = 0.1 * direction;
-    double oldZoom = m_zoomFactor;
-    m_zoomFactor = qBound(0.1, m_zoomFactor + increment, 10.0);
+    const double minZoom = minZoomFactor();
+    const double maxZoom = std::max(10.0, minZoom * 50.0);
+    constexpr double kZoomStep = 1.25;
+
+    const double oldZoom = std::max(m_zoomFactor, minZoom);
+    const double targetZoom = (direction > 0)
+        ? (oldZoom * kZoomStep)
+        : (oldZoom / kZoomStep);
+    m_zoomFactor = qBound(minZoom, targetZoom, maxZoom);
 
     if (center.isNull()) {
         // Zoom centered on current CNC/stage position
@@ -282,10 +295,16 @@ void MosaicWidget::doZoom(int direction, QPointF center)
 void MosaicWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    if (!m_hasInitializedView && m_totalWidth > 0 && m_totalHeight > 0 && !rect().isEmpty()) {
-        fitToWindow();
-        m_hasInitializedView = true;
-        return;
+    if (m_totalWidth > 0 && m_totalHeight > 0 && !rect().isEmpty()) {
+        if (!m_hasInitializedView) {
+            fitToWindow();
+            m_hasInitializedView = true;
+            return;
+        }
+        const double minZoom = minZoomFactor();
+        if (m_zoomFactor < minZoom) {
+            m_zoomFactor = minZoom;
+        }
     }
     clampPanOffset();
     updateScrollbars();

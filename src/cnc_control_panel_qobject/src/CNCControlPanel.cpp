@@ -531,7 +531,11 @@ void CNCControlPanel::parseStatus(const QString &statusStr, qint64 sourceTimesta
             processQueue();
         }
 
+        const bool hadStatus = hasControllerStatus();
         m_lastState = parts[0];
+        if (!hadStatus && hasControllerStatus()) {
+            updateAutofocusControlsEnabled();
+        }
 
         // A controller that drops into Alarm or Check will not answer further
         // jogs, so end the search instead of letting it run into the timeout.

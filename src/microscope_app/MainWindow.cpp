@@ -3633,7 +3633,10 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
 
     log(QString("MCP scan requested: X%1-%2 Y%3-%4 F%5")
             .arg(xMin).arg(xMax).arg(yMin).arg(yMax).arg(scanFeedrate));
-    startScan(areas, useHomeX, useHomeY, useSerpentine, scanFeedrate);
+    const bool useHomeXAtStart = m_scanPanel ? m_scanPanel->scanHomeXAtStart() : false;
+    const bool useHomeYAtStart = m_scanPanel ? m_scanPanel->scanHomeYAtStart() : false;
+    startScan(areas, useHomeX, useHomeY, useSerpentine, scanFeedrate,
+              useHomeXAtStart, useHomeYAtStart);
     if (!m_isScanning)
         return mcpJsonResult(false, "The scan could not be started. Check the stage connection and log.");
 
@@ -5969,7 +5972,8 @@ void MainWindow::onMosaicScanRequested(double xMin, double yMin, double xMax, do
 }
 
 void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
-                            bool serpentine, int feedrate)
+                            bool serpentine, int feedrate,
+                            bool homeXAtStart, bool homeYAtStart)
 {
     clearKeyboardJog();
     if (!m_cncControlPanel || areas.isEmpty()) return;
@@ -6015,6 +6019,15 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
         m_camera->setPreviewQueueDepth(4);
     m_cncControlPanel->sendCommand("G90");
     m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
+    // Optional one-time homing at scan start (skip if per-row homing already homes before row 0).
+    if (homeXAtStart && !homeX) {
+        log("Homing X at start of scan...");
+        m_cncControlPanel->sendCommand("$HX");
+    }
+    if (homeYAtStart && !homeY) {
+        log("Homing Y at start of scan...");
+        m_cncControlPanel->sendCommand("$HY");
+    }
     if (!setupNextScanRegion()) {
         m_isScanning = false;
         if (m_camera)

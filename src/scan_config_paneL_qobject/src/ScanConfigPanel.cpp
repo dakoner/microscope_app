@@ -68,6 +68,13 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     layout->addLayout(styleLayout);
 
     // Homing
+    m_homeXAtStartCheckbox = new QCheckBox("Home X at start of scan");
+    m_homeYAtStartCheckbox = new QCheckBox("Home Y at start of scan");
+    m_homeXAtStartCheckbox->setChecked(false);
+    m_homeYAtStartCheckbox->setChecked(false);
+    layout->addWidget(m_homeXAtStartCheckbox);
+    layout->addWidget(m_homeYAtStartCheckbox);
+
     m_homeXCheckbox = new QCheckBox("Home X before each row");
     m_homeYCheckbox = new QCheckBox("Home Y before each row");
     m_homeXCheckbox->setChecked(false);
@@ -277,6 +284,8 @@ void ScanConfigPanel::scanStarted()
 {
     m_isScanningUi = true;
     m_startButton->setEnabled(false);
+    m_homeXAtStartCheckbox->setEnabled(false);
+    m_homeYAtStartCheckbox->setEnabled(false);
     m_homeXCheckbox->setEnabled(false);
     m_homeYCheckbox->setEnabled(false);
     m_radioLeftRight->setEnabled(false);
@@ -295,7 +304,9 @@ void ScanConfigPanel::onStartClicked()
                          m_homeXCheckbox->isChecked(),
                          m_homeYCheckbox->isChecked(),
                          m_radioSerpentine->isChecked(),
-                         m_scanFeedrateInput->value());
+                         m_scanFeedrateInput->value(),
+                         m_homeXAtStartCheckbox->isChecked(),
+                         m_homeYAtStartCheckbox->isChecked());
 }
 
 void ScanConfigPanel::scanFinished(bool /* success */)
@@ -303,6 +314,8 @@ void ScanConfigPanel::scanFinished(bool /* success */)
     m_isScanningUi = false;
     m_startButton->setEnabled(!m_scanAreas.isEmpty());
     m_cancelButton->setEnabled(false);
+    m_homeXAtStartCheckbox->setEnabled(true);
+    m_homeYAtStartCheckbox->setEnabled(true);
     m_homeXCheckbox->setEnabled(true);
     m_homeYCheckbox->setEnabled(true);
     m_radioLeftRight->setEnabled(true);

@@ -539,7 +539,7 @@ def stitch_scan(
     seam_plans: list[tuple[int, int, int, int, int, list[tuple[int, list[int]]]]] = []
     needed_right: set[int] = set()
     needed_left: set[int] = set()
-    left_crop_w = min(W, max(420, nom_ov_w + 220))
+    left_crop_w = min(W, max(760, nom_ov_w + 460))
 
     for i in range(n_strips - 1):
         s1, s2 = seg_ids[i], seg_ids[i + 1]
@@ -564,7 +564,7 @@ def stitch_scan(
         for k1 in picks:
             f1 = id1[int(k1)]
             k2_c = int(np.argmin(np.abs(y2_arr - pos_y[f1])))
-            f2s = [id2[k2] for k2 in range(max(0, k2_c - 1), min(len(id2), k2_c + 2))]
+            f2s = [id2[k2] for k2 in range(max(0, k2_c - 2), min(len(id2), k2_c + 3))]
             pair_list.append((f1, f2s))
             needed_right.add(f1)
             needed_left.update(f2s)
@@ -588,7 +588,10 @@ def stitch_scan(
             del hp, bgr
 
     seam_edges: list[tuple[int, int, float, float, float]] = []
-    for i, s1, s2, px0, px1, pair_list in seam_plans:
+
+    def _match_seam(px0: int, px1: int, pair_list: list[tuple[int, list[int]]],
+                    rx: int, ry: int, max_dx: float, max_dy: float,
+                    corr_thr: float, margin_thr: float) -> tuple[int, int, float, float, float, float, float]:
         obs_dx_list: list[float] = []
         obs_dy_list: list[float] = []
         obs_corr_list: list[float] = []
@@ -615,23 +618,23 @@ def stitch_scan(
                 pred_fdy = y1_cur - pos_y[f2]
                 ex0 = int(round(px0 + pred_fdx))
                 ey0 = int(round(180 + pred_fdy))
-                sx0 = max(0, ex0 - 90)
-                sy0 = max(0, ey0 - 60)
-                sx1 = min(hp2_l.shape[1], ex0 + pw + 90)
-                sy1 = min(H, ey0 + ph + 60)
+                sx0 = max(0, ex0 - rx)
+                sy0 = max(0, ey0 - ry)
+                sx1 = min(hp2_l.shape[1], ex0 + pw + rx)
+                sy1 = min(H, ey0 + ph + ry)
                 if sx1 - sx0 <= pw + 4 or sy1 - sy0 <= ph + 4:
                     continue
                 res = cv2.matchTemplate(hp2_l[sy0:sy1, sx0:sx1].astype(np.float32), patch, cv2.TM_CCOEFF_NORMED)
                 _, mv, _, ml = cv2.minMaxLoc(res)
                 margin = _peak_margin(res, ml[0], ml[1], suppress_rad=12)
-                if mv >= min_corr and margin >= min_peak_margin:
+                if mv >= corr_thr and margin >= margin_thr:
                     if best is None or mv > best[0]:
                         sub_x, sub_y = _subpixel_peak(res, ml[0], ml[1])
                         fdx = (sx0 + sub_x) - px0
                         fdy = (sy0 + sub_y) - 180.0
                         dX_req = (x1_cur - pos_x[f2]) - fdx
                         dY_req = (y1_cur - pos_y[f2]) - fdy
-                        if abs(dX_req) <= 85.0 and abs(dY_req) <= 55.0:
+                        if abs(dX_req) <= max_dx and abs(dY_req) <= max_dy:
                             best = (float(mv), dX_req, dY_req)
 
             if best is not None:
@@ -639,25 +642,61 @@ def stitch_scan(
                 obs_dx_list.append(best[1])
                 obs_dy_list.append(best[2])
 
-        if len(obs_dx_list) >= 3:
-            dxs = np.array(obs_dx_list)
-            dys = np.array(obs_dy_list)
-            med_dx = float(np.median(dxs))
-            med_dy = float(np.median(dys))
-            inliers = (np.abs(dxs - med_dx) < 5.0) & (np.abs(dys - med_dy) < 6.0)
-            if np.sum(inliers) >= 3:
-                m_dx = float(np.median(dxs[inliers]))
-                m_dy = float(np.median(dys[inliers]))
-                std_dx = float(np.std(dxs[inliers]))
-                std_dy = float(np.std(dys[inliers]))
-                seam_edges.append((i, i + 1, m_dx, m_dy, 40.0 * float(np.sum(inliers))))
-                print(f"  Strip {s1:2d}->{s2:2d}: {int(np.sum(inliers)):2d}/{len(dxs):2d} inliers "
-                      f"(med_corr={np.median(obs_corr_list):.4f}), "
-                      f"seam shift=(dX={m_dx:+.2f}±{std_dx:.2f}, dY={m_dy:+.2f}±{std_dy:.2f}) px")
-            else:
-                print(f"  Strip {s1:2d}->{s2:2d}: inconsistent matches, keeping stage pose")
+        if len(obs_dx_list) < 2:
+            return 0, len(obs_dx_list), 0.0, 0.0, 0.0, 0.0, 0.0
+
+        dxs = np.array(obs_dx_list)
+        dys = np.array(obs_dy_list)
+        corrs = np.array(obs_corr_list)
+        best_inliers = None
+        best_score = (-1, -1.0)
+        for k in range(len(dxs)):
+            mask = (np.abs(dxs - dxs[k]) < 5.0) & (np.abs(dys - dys[k]) < 6.0)
+            cnt = int(np.sum(mask))
+            csum = float(np.sum(corrs[mask]))
+            if (cnt, csum) > best_score:
+                best_score = (cnt, csum)
+                best_inliers = mask
+        inlier_cnt = best_score[0]
+        inlier_med_corr = float(np.median(corrs[best_inliers])) if inlier_cnt > 0 else 0.0
+        m_dx = float(np.median(dxs[best_inliers])) if inlier_cnt > 0 else 0.0
+        m_dy = float(np.median(dys[best_inliers])) if inlier_cnt > 0 else 0.0
+        std_dx = float(np.std(dxs[best_inliers])) if inlier_cnt > 0 else 0.0
+        std_dy = float(np.std(dys[best_inliers])) if inlier_cnt > 0 else 0.0
+        return inlier_cnt, len(dxs), inlier_med_corr, m_dx, m_dy, std_dx, std_dy
+
+    for i, s1, s2, px0, px1, pair_list in seam_plans:
+        inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy = _match_seam(
+            px0, px1, pair_list,
+            rx=160, ry=140, max_dx=155.0, max_dy=135.0,
+            corr_thr=min_corr, margin_thr=min_peak_margin,
+        )
+        used_wide = False
+        accepted = (inlier_cnt >= 3) or (inlier_cnt == 2 and med_c >= 0.78)
+        if not accepted:
+            # Automatic wide-search fallback for large backlash/homing jumps (e.g. Strip 1->2)
+            w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy = _match_seam(
+                px0, px1, pair_list,
+                rx=440, ry=240, max_dx=430.0, max_dy=230.0,
+                corr_thr=max(min_corr, 0.78), margin_thr=max(min_peak_margin, 0.06),
+            )
+            if w_cnt >= 3 or (w_cnt == 2 and w_c >= 0.85):
+                inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy = (
+                    w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy
+                )
+                accepted = True
+                used_wide = True
+
+        if accepted:
+            seam_edges.append((i, i + 1, m_dx, m_dy, 40.0 * float(inlier_cnt)))
+            tag = " [wide]" if used_wide else ""
+            print(f"  Strip {s1:2d}->{s2:2d}: {inlier_cnt:2d}/{n_obs:2d} inliers "
+                  f"(med_corr={med_c:.4f}), "
+                  f"seam shift=(dX={m_dx:+.2f}±{std_dx:.2f}, dY={m_dy:+.2f}±{std_dy:.2f}) px{tag}")
+        elif n_obs >= 2:
+            print(f"  Strip {s1:2d}->{s2:2d}: inconsistent matches (max cluster {inlier_cnt}/{n_obs}), keeping stage pose")
         else:
-            print(f"  Strip {s1:2d}->{s2:2d}: only {len(obs_dx_list)} clean matches >= {min_corr}, keeping stage pose")
+            print(f"  Strip {s1:2d}->{s2:2d}: only {n_obs} clean matches >= {min_corr}, keeping stage pose")
 
     right_cache.clear()
     left_cache.clear()
