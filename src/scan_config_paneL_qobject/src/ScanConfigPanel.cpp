@@ -55,16 +55,34 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
 
     layout->addWidget(wpRectGroup);
 
-    // Scan style
+    // Scan axis (X-rows vs Y-columns)
+    auto *axisLayout = new QHBoxLayout;
+    axisLayout->addWidget(new QLabel("Scan Axis:"));
+    m_radioScanXRows = new QRadioButton("X-Rows");
+    m_radioScanYCols = new QRadioButton("Y-Columns");
+    m_radioScanXRows->setToolTip("Scan continuous horizontal strips along X, stepping along Y between rows.");
+    m_radioScanYCols->setToolTip("Scan continuous vertical strips along Y, stepping along X between columns.");
+    m_radioScanYCols->setChecked(true);
+    auto *axisGroup = new QButtonGroup(this);
+    axisGroup->addButton(m_radioScanXRows);
+    axisGroup->addButton(m_radioScanYCols);
+    axisLayout->addWidget(m_radioScanXRows);
+    axisLayout->addWidget(m_radioScanYCols);
+    axisLayout->addStretch();
+    layout->addLayout(axisLayout);
+
+    // Scan style (one-way vs serpentine; labels adapt to selected Scan Axis)
     auto *styleLayout = new QHBoxLayout;
-    m_radioLeftRight = new QRadioButton("Left-Right");
+    styleLayout->addWidget(new QLabel("Pattern:"));
+    m_radioOneWay = new QRadioButton("One-Way (+Y)");
     m_radioSerpentine = new QRadioButton("Serpentine");
-    m_radioLeftRight->setChecked(true);
+    m_radioOneWay->setChecked(true);
     auto *styleGroup = new QButtonGroup(this);
-    styleGroup->addButton(m_radioLeftRight);
+    styleGroup->addButton(m_radioOneWay);
     styleGroup->addButton(m_radioSerpentine);
-    styleLayout->addWidget(m_radioLeftRight);
+    styleLayout->addWidget(m_radioOneWay);
     styleLayout->addWidget(m_radioSerpentine);
+    styleLayout->addStretch();
     layout->addLayout(styleLayout);
 
     // Homing
@@ -75,8 +93,8 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     layout->addWidget(m_homeXAtStartCheckbox);
     layout->addWidget(m_homeYAtStartCheckbox);
 
-    m_homeXCheckbox = new QCheckBox("Home X before each row");
-    m_homeYCheckbox = new QCheckBox("Home Y before each row");
+    m_homeXCheckbox = new QCheckBox("Home X before each column");
+    m_homeYCheckbox = new QCheckBox("Home Y before each column");
     m_homeXCheckbox->setChecked(false);
     m_homeYCheckbox->setChecked(false);
     layout->addWidget(m_homeXCheckbox);
@@ -119,10 +137,40 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
             this, &ScanConfigPanel::onSetAreaFromWaypointsClicked);
     connect(m_btnAddWaypointArea, &QPushButton::clicked,
             this, &ScanConfigPanel::onAddAreaFromWaypointsClicked);
+    connect(m_radioScanXRows, &QRadioButton::toggled,
+            this, &ScanConfigPanel::updateScanAxisLabels);
+    connect(m_radioScanYCols, &QRadioButton::toggled,
+            this, &ScanConfigPanel::updateScanAxisLabels);
     connect(m_startButton, &QPushButton::clicked, this, &ScanConfigPanel::onStartClicked);
     connect(m_cancelButton, &QPushButton::clicked, this, &ScanConfigPanel::cancelScanSignal);
 
+    updateScanAxisLabels();
     updateWaypointRectControls();
+}
+
+void ScanConfigPanel::updateScanAxisLabels()
+{
+    const bool xRows = m_radioScanXRows && m_radioScanXRows->isChecked();
+    if (m_radioOneWay) {
+        m_radioOneWay->setText(xRows ? QStringLiteral("One-Way (+X)")
+                                     : QStringLiteral("One-Way (+Y)"));
+        m_radioOneWay->setToolTip(
+            xRows ? QStringLiteral("Scan every row in the same direction (X_min to X_max, left to right), returning to the start of each row.")
+                  : QStringLiteral("Scan every column in the same direction (Y_min to Y_max), returning to the start of each column."));
+    }
+    if (m_radioSerpentine) {
+        m_radioSerpentine->setToolTip(
+            xRows ? QStringLiteral("Alternate scan direction (+X / -X) on consecutive rows.")
+                  : QStringLiteral("Alternate scan direction (+Y / -Y) on consecutive columns."));
+    }
+    if (m_homeXCheckbox) {
+        m_homeXCheckbox->setText(xRows ? QStringLiteral("Home X before each row")
+                                       : QStringLiteral("Home X before each column"));
+    }
+    if (m_homeYCheckbox) {
+        m_homeYCheckbox->setText(xRows ? QStringLiteral("Home Y before each row")
+                                       : QStringLiteral("Home Y before each column"));
+    }
 }
 
 void ScanConfigPanel::updateScanAreas(const QVector<QRectF> &areas)
@@ -288,7 +336,9 @@ void ScanConfigPanel::scanStarted()
     m_homeYAtStartCheckbox->setEnabled(false);
     m_homeXCheckbox->setEnabled(false);
     m_homeYCheckbox->setEnabled(false);
-    m_radioLeftRight->setEnabled(false);
+    m_radioScanXRows->setEnabled(false);
+    m_radioScanYCols->setEnabled(false);
+    m_radioOneWay->setEnabled(false);
     m_radioSerpentine->setEnabled(false);
     m_scanFeedrateInput->setEnabled(false);
     m_cancelButton->setEnabled(true);
@@ -306,7 +356,8 @@ void ScanConfigPanel::onStartClicked()
                          m_radioSerpentine->isChecked(),
                          m_scanFeedrateInput->value(),
                          m_homeXAtStartCheckbox->isChecked(),
-                         m_homeYAtStartCheckbox->isChecked());
+                         m_homeYAtStartCheckbox->isChecked(),
+                         m_radioScanXRows->isChecked());
 }
 
 void ScanConfigPanel::scanFinished(bool /* success */)
@@ -318,7 +369,9 @@ void ScanConfigPanel::scanFinished(bool /* success */)
     m_homeYAtStartCheckbox->setEnabled(true);
     m_homeXCheckbox->setEnabled(true);
     m_homeYCheckbox->setEnabled(true);
-    m_radioLeftRight->setEnabled(true);
+    m_radioScanXRows->setEnabled(true);
+    m_radioScanYCols->setEnabled(true);
+    m_radioOneWay->setEnabled(true);
     m_radioSerpentine->setEnabled(true);
     m_scanFeedrateInput->setEnabled(true);
     updateWaypointRectControls();

@@ -33,6 +33,7 @@ public:
     void scanStarted();
 
     QVector<QRectF> scanAreas() const { return m_scanAreas; }
+    bool scanXRows() const { return m_radioScanXRows->isChecked(); }
     bool scanSerpentine() const { return m_radioSerpentine->isChecked(); }
     bool scanHomeXAtStart() const { return m_homeXAtStartCheckbox->isChecked(); }
     bool scanHomeYAtStart() const { return m_homeYAtStartCheckbox->isChecked(); }
@@ -45,10 +46,11 @@ public slots:
     void updateProgress(int current, int total);
 
 signals:
-    // areas, homeX, homeY, isSerpentine, scanFeedrate, homeXAtStart, homeYAtStart
+    // areas, homeX, homeY, isSerpentine, scanFeedrate, homeXAtStart, homeYAtStart, scanXRows
     void startScanSignal(const QVector<QRectF> &areas, bool homeX, bool homeY,
                          bool serpentine, int feedrate,
-                         bool homeXAtStart, bool homeYAtStart);
+                         bool homeXAtStart, bool homeYAtStart,
+                         bool scanXRows);
     void cancelScanSignal();
     void scanAreaFromWaypointsRequested(const QRectF &areaMm, bool append);
 
@@ -57,6 +59,7 @@ private slots:
     void onSetAreaFromWaypointsClicked();
     void onAddAreaFromWaypointsClicked();
     void updateWaypointRectControls();
+    void updateScanAxisLabels();
 
 private:
     bool selectedWaypointRect(QRectF *rectOut, QString *reasonOut = nullptr) const;
@@ -67,8 +70,10 @@ private:
     QPushButton *m_btnSetWaypointArea = nullptr;
     QPushButton *m_btnAddWaypointArea = nullptr;
     QLabel *m_lblWaypointRectInfo = nullptr;
+    QRadioButton *m_radioScanXRows = nullptr;
+    QRadioButton *m_radioScanYCols = nullptr;
     QRadioButton *m_radioSerpentine = nullptr;
-    QRadioButton *m_radioLeftRight = nullptr;
+    QRadioButton *m_radioOneWay = nullptr;
     QCheckBox *m_homeXAtStartCheckbox = nullptr;
     QCheckBox *m_homeYAtStartCheckbox = nullptr;
     QCheckBox *m_homeXCheckbox = nullptr;

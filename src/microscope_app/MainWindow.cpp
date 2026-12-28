@@ -3635,8 +3635,9 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
             .arg(xMin).arg(xMax).arg(yMin).arg(yMax).arg(scanFeedrate));
     const bool useHomeXAtStart = m_scanPanel ? m_scanPanel->scanHomeXAtStart() : false;
     const bool useHomeYAtStart = m_scanPanel ? m_scanPanel->scanHomeYAtStart() : false;
+    const bool useScanAlongX = m_scanPanel ? m_scanPanel->scanXRows() : false;
     startScan(areas, useHomeX, useHomeY, useSerpentine, scanFeedrate,
-              useHomeXAtStart, useHomeYAtStart);
+              useHomeXAtStart, useHomeYAtStart, useScanAlongX);
     if (!m_isScanning)
         return mcpJsonResult(false, "The scan could not be started. Check the stage connection and log.");
 
@@ -3646,7 +3647,8 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
                                      {"feedrate_mm_min", scanFeedrate},
                                      {"serpentine", useSerpentine},
                                      {"home_x", useHomeX},
-                                     {"home_y", useHomeY}});
+                                     {"home_y", useHomeY},
+                                     {"scan_axis", useScanAlongX ? "x_rows" : "y_columns"}});
 }
 
 std::string MainWindow::mcpCancelScanJson()
@@ -5973,7 +5975,8 @@ void MainWindow::onMosaicScanRequested(double xMin, double yMin, double xMax, do
 
 void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
                             bool serpentine, int feedrate,
-                            bool homeXAtStart, bool homeYAtStart)
+                            bool homeXAtStart, bool homeYAtStart,
+                            bool scanAlongX)
 {
     clearKeyboardJog();
     if (!m_cncControlPanel || areas.isEmpty()) return;
@@ -5993,6 +5996,7 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     m_scanHomeX = homeX;
     m_scanHomeY = homeY;
     m_scanSerpentine = serpentine;
+    m_scanAlongX = scanAlongX;
     m_scanFeedrate = feedrate;
     m_isScanning = true;
     // The scan owns the stage, so the Z axis is not available for focusing.
@@ -6004,15 +6008,15 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     int imgW = m_currentPixmap.width();
     int imgH = m_currentPixmap.height();
 
-    // Columns run along Y.  Camera axes are square to the stage axes, so the
-    // frame width maps to stage X and the height to stage Y unless a camera
-    // rotation is configured.
+    // Camera axes are square to the stage axes, so the frame width maps to stage X
+    // and the height to stage Y unless a camera rotation is configured.
     const bool axesSwapped = (m_scanCameraRotationDeg % 180) != 0;
     const int orientedW = axesSwapped ? imgH : imgW;
     const int orientedH = axesSwapped ? imgW : imgH;
     m_scanFovXMm = orientedW / scanScaleXPxPerMm();
     m_scanFovYMm = orientedH / scanScaleYPxPerMm();
-    m_scanStepX = m_scanFovXMm * 0.75;
+    m_scanStepX = m_scanAlongX ? 0.0 : (m_scanFovXMm * 0.75);
+    m_scanStepY = m_scanAlongX ? (m_scanFovYMm * 0.75) : 0.0;
 
     m_cncControlPanel->setStatusPollIntervalMs(m_cncControlPanel->isRemoteMode() ? 50 : 25);
     if (m_camera)
@@ -6043,13 +6047,94 @@ void MainWindow::scanNextRow()
 {
     if (!m_isScanning || !m_cncControlPanel) return;
 
-    // Now scan along Y for each X-column
+    const int travelFeedrate = std::max(1, m_cncControlPanel->feedrate());
+
+    if (m_scanAlongX) {
+        // X-row scanning: scan along X for each Y-row
+        if (m_scanCurrentRow < m_scanTotalRows) {
+            m_scanCaptureSegmentNumber = m_scanCurrentRow + 1;
+            const double scanHeight = m_scanYMax - m_scanYMin;
+            const double scanWidth = m_scanXMax - m_scanXMin;
+            const double maxCenterY = m_scanYMax - (m_scanFovYMm / 2.0);
+            const double yTarget = (scanHeight <= m_scanFovYMm)
+                ? (0.5 * (m_scanYMin + m_scanYMax))
+                : std::min(m_scanCurrentY, maxCenterY);
+            const double startX = (scanWidth <= m_scanFovXMm)
+                ? (0.5 * (m_scanXMin + m_scanXMax))
+                : (m_scanXMin + (m_scanFovXMm / 2.0));
+            const double endX = (scanWidth <= m_scanFovXMm)
+                ? startX
+                : (m_scanXMax - (m_scanFovXMm / 2.0));
+            const bool reverseRow = m_scanSerpentine && (m_scanCurrentRow % 2 == 1);
+            const double rowStartX = reverseRow ? endX : startX;
+            const double rowEndX = reverseRow ? startX : endX;
+
+            if (m_scanHomeX || m_scanHomeY) {
+                if (m_scanHomeY)
+                    m_cncControlPanel->sendCommand("$HY");
+                if (m_scanHomeX)
+                    m_cncControlPanel->sendCommand("$HX");
+
+                // Move Y first to the target row, then X (no diagonal moves).
+                m_cncControlPanel->sendCommand(
+                    QString("G1 Y%1 F%2")
+                        .arg(yTarget, 0, 'f', 3)
+                        .arg(travelFeedrate));
+                m_cncControlPanel->sendCommand(
+                    QString("G1 X%1 F%2")
+                        .arg(rowStartX, 0, 'f', 3)
+                        .arg(travelFeedrate));
+                m_scanIsFirstStrip = false;
+            } else if (m_scanIsFirstStrip || !m_scanSerpentine) {
+                // Move Y first to the target row, then X (no diagonal moves).
+                m_cncControlPanel->sendCommand(
+                    QString("G1 Y%1 F%2")
+                        .arg(yTarget, 0, 'f', 3)
+                        .arg(travelFeedrate));
+                m_cncControlPanel->sendCommand(
+                    QString("G1 X%1 F%2")
+                        .arg(rowStartX, 0, 'f', 3)
+                        .arg(travelFeedrate));
+                m_scanIsFirstStrip = false;
+            } else {
+                m_cncControlPanel->sendCommand(
+                    QString("G1 Y%1 F%2")
+                        .arg(yTarget, 0, 'f', 3)
+                        .arg(travelFeedrate));
+            }
+
+            m_cncControlPanel->sendCommand("G4 P0");
+            m_cncControlPanel->sendCommand("__SCAN_ROW_START__");
+            m_cncControlPanel->sendCommand(
+                QString("G1 X%1 F%2")
+                    .arg(rowEndX, 0, 'f', 3)
+                    .arg(m_scanFeedrate));
+            m_cncControlPanel->sendCommand("G4 P0");
+            m_cncControlPanel->sendCommand("__SCAN_ROW_END__");
+
+            m_scanCurrentRow++;
+            m_scanCurrentY += m_scanStepY;
+        } else {
+            m_cncControlPanel->sendCommand("__SCAN_DONE__");
+        }
+        return;
+    }
+
+    // Y-column scanning: scan along Y for each X-column
     if (m_scanCurrentCol < m_scanTotalCols) {
         m_scanCaptureSegmentNumber = m_scanCurrentCol + 1;
-        const int travelFeedrate = std::max(1, m_cncControlPanel->feedrate());
-        double xTarget = m_scanCurrentX;
-        double startY = m_scanYMin + (m_scanFovYMm / 2.0);
-        double endY = m_scanYMax - (m_scanFovYMm / 2.0);
+        const double scanWidth = m_scanXMax - m_scanXMin;
+        const double scanHeight = m_scanYMax - m_scanYMin;
+        const double maxCenterX = m_scanXMax - (m_scanFovXMm / 2.0);
+        const double xTarget = (scanWidth <= m_scanFovXMm)
+            ? (0.5 * (m_scanXMin + m_scanXMax))
+            : std::min(m_scanCurrentX, maxCenterX);
+        const double startY = (scanHeight <= m_scanFovYMm)
+            ? (0.5 * (m_scanYMin + m_scanYMax))
+            : (m_scanYMin + (m_scanFovYMm / 2.0));
+        const double endY = (scanHeight <= m_scanFovYMm)
+            ? startY
+            : (m_scanYMax - (m_scanFovYMm / 2.0));
         bool reverseCol = m_scanSerpentine && (m_scanCurrentCol % 2 == 1);
         double colStartY = reverseCol ? endY : startY;
         double colEndY = reverseCol ? startY : endY;
@@ -6118,9 +6203,10 @@ void MainWindow::onRowFinished()
     flushPendingScanFrames(true);
     m_scanCaptureEnabled = false;
     m_scanCaptureSegmentNumber = 0;
-    m_scanCurrentRow++;
+    m_scanCompletedStrips++;
+    const int totalStrips = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
     if (m_scanPanel)
-        m_scanPanel->updateProgress(m_scanCurrentRow, m_scanTotalRows);
+        m_scanPanel->updateProgress(m_scanCompletedStrips, totalStrips);
     QTimer::singleShot(100, this, &MainWindow::scanNextRow);
 }
 
@@ -6188,12 +6274,35 @@ bool MainWindow::setupNextScanRegion()
     m_scanYMax = area.y() + area.height();
 
     const double scanWidth = m_scanXMax - m_scanXMin;
-    m_scanTotalCols = m_scanStepX > 0 ? static_cast<int>(scanWidth / m_scanStepX) : 0;
-    m_scanTotalRows = m_scanTotalCols;
+    const double scanHeight = m_scanYMax - m_scanYMin;
     m_scanCurrentRow = 0;
     m_scanCurrentCol = 0;
-    m_scanCurrentX = m_scanXMin + (m_scanFovXMm / 2.0);
+    m_scanCompletedStrips = 0;
     m_scanIsFirstStrip = true;
+
+    if (m_scanAlongX) {
+        m_scanTotalRows = (m_scanStepY > 0.0)
+            ? ((scanHeight <= m_scanFovYMm)
+                   ? 1
+                   : (static_cast<int>(std::ceil((scanHeight - m_scanFovYMm) / m_scanStepY)) + 1))
+            : 0;
+        m_scanTotalCols = 0;
+        m_scanCurrentY = (scanHeight <= m_scanFovYMm)
+            ? (0.5 * (m_scanYMin + m_scanYMax))
+            : (m_scanYMin + (m_scanFovYMm / 2.0));
+        m_scanCurrentX = m_scanXMin + (m_scanFovXMm / 2.0);
+    } else {
+        m_scanTotalCols = (m_scanStepX > 0.0)
+            ? ((scanWidth <= m_scanFovXMm)
+                   ? 1
+                   : (static_cast<int>(std::ceil((scanWidth - m_scanFovXMm) / m_scanStepX)) + 1))
+            : 0;
+        m_scanTotalRows = m_scanTotalCols;
+        m_scanCurrentX = (scanWidth <= m_scanFovXMm)
+            ? (0.5 * (m_scanXMin + m_scanXMax))
+            : (m_scanXMin + (m_scanFovXMm / 2.0));
+        m_scanCurrentY = m_scanYMin + (m_scanFovYMm / 2.0);
+    }
 
     m_pendingScanFrames.clear();
     resetScanCompositeBuffer();
@@ -6212,24 +6321,30 @@ bool MainWindow::setupNextScanRegion()
     m_scanRecordFps = 0.0;
     writeScanMetadataFile(imgW, imgH, false);
 
-    log(QString("Starting Mosaic Scan region %1/%2: %3 columns.")
+    const int totalStrips = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
+    const QString stripLabel = m_scanAlongX ? QStringLiteral("X-rows") : QStringLiteral("Y-columns");
+    const double activeStepMm = m_scanAlongX ? m_scanStepY : m_scanStepX;
+    log(QString("Starting Mosaic Scan region %1/%2: %3 %4.")
             .arg(m_scanRegionIndex + 1)
             .arg(m_scanRegions.size())
-            .arg(m_scanTotalCols));
-    log(QString("Scan geometry: FOV %1 x %2 mm, column step %3 mm, scale %4 x %5 px/mm, camera rotation %6 deg.")
+            .arg(totalStrips)
+            .arg(stripLabel));
+    log(QString("Scan geometry: FOV %1 x %2 mm, %3 step %4 mm, scale %5 x %6 px/mm, camera rotation %7 deg.")
             .arg(m_scanFovXMm, 0, 'f', 3)
             .arg(m_scanFovYMm, 0, 'f', 3)
-            .arg(m_scanStepX, 0, 'f', 3)
+            .arg(m_scanAlongX ? QStringLiteral("row") : QStringLiteral("column"))
+            .arg(activeStepMm, 0, 'f', 3)
             .arg(scanScaleXPxPerMm(), 0, 'f', 1)
             .arg(scanScaleYPxPerMm(), 0, 'f', 1)
             .arg(m_scanCameraRotationDeg));
     if (m_scanPanel) {
         m_scanPanel->updateStatus(
-            QString("Scanning region %1/%2 (%3 columns).")
+            QString("Scanning region %1/%2 (%3 %4).")
                 .arg(m_scanRegionIndex + 1)
                 .arg(m_scanRegions.size())
-                .arg(m_scanTotalCols));
-        m_scanPanel->updateProgress(0, m_scanTotalCols);
+                .arg(totalStrips)
+                .arg(stripLabel));
+        m_scanPanel->updateProgress(0, totalStrips);
     }
 
     startScanRecording();
@@ -6352,9 +6467,11 @@ void MainWindow::writeScanMetadataFile(int imageWidth, int imageHeight, bool com
     fov["y"] = m_scanFovYMm;
     root["fov_mm"] = fov;
 
+    root["scan_axis"] = m_scanAlongX ? QStringLiteral("x_rows") : QStringLiteral("y_columns");
     root["step_x_mm"] = m_scanStepX;
     root["step_y_mm"] = m_scanStepY;
-    root["planned_rows"] = m_scanTotalRows;
+    root["planned_rows"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
+    root["planned_strips"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
     root["feedrate"] = m_scanFeedrate;
     root["serpentine"] = m_scanSerpentine;
     root["home_x"] = m_scanHomeX;

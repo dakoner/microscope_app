@@ -194,7 +194,8 @@ private slots:
                              double yMax);
   void startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
                  bool serpentine, int feedrate,
-                 bool homeXAtStart = false, bool homeYAtStart = false);
+                 bool homeXAtStart = false, bool homeYAtStart = false,
+                 bool scanAlongX = false);
   void scanNextRow();
   void onScanRowStartReady();
   void onRowFinished();
@@ -337,6 +338,7 @@ private:
     int m_scanRegionIndex = 0;
     int m_scanCurrentRow = 0;
     int m_scanTotalRows = 0;
+    int m_scanCompletedStrips = 0;
     // Column-based scanning variables
     int m_scanCurrentCol = 0;
     int m_scanTotalCols = 0;
@@ -345,6 +347,7 @@ private:
     double m_scanXMin = 0, m_scanYMin = 0, m_scanXMax = 0, m_scanYMax = 0;
     bool m_scanHomeX = false, m_scanHomeY = false;
     bool m_scanSerpentine = false;
+    bool m_scanAlongX = false;
     int m_scanFeedrate = 500;
     double m_scanStepY = 0;
     double m_scanCurrentY = 0;
