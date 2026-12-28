@@ -331,7 +331,7 @@ void MosaicPanel::updateMosaic(const QImage &cameraFrame, double cncXMm, double 
             int srcH = intersection.height();
 
             blendIntoTile(tile, coverage, destX, destY, scaledFrame, srcX, srcY, srcW, srcH, clampedMaxQ);
-            m_displayWidget->updateTile(r, c, tile);
+            m_displayWidget->updateTile(r, c, tile, QRect(destX, destY, srcW, srcH));
         }
     }
 
@@ -434,11 +434,13 @@ bool MosaicPanel::alignFrameToMosaic(const QImage &scaledFrame, int nominalDrawX
     if (speed > 0.15) {
         const double ux = std::abs(velXMmPerSec) / speed;
         const double uy = std::abs(velYMmPerSec) / speed;
-        const double travelExtra = std::clamp(16.0 + 2.0 * speed, 16.0, 36.0);
-        const int maxRx = std::min(48, fw / 3);
-        const int maxRy = std::min(48, fh / 3);
-        searchRx = std::clamp(static_cast<int>(std::lround(10.0 + travelExtra * ux)), 10, maxRx);
-        searchRy = std::clamp(static_cast<int>(std::lround(10.0 + travelExtra * uy)), 10, maxRy);
+        // Tight lag-compensated search window (~+/-20 mosaic px = +/-133 camera px along motion)
+        // keeps per-frame optical alignment under ~1 ms at 1000 mm/min.
+        const double travelExtra = std::clamp(8.0 + 0.75 * speed, 8.0, 20.0);
+        const int maxRx = std::min(24, fw / 4);
+        const int maxRy = std::min(24, fh / 4);
+        searchRx = std::clamp(static_cast<int>(std::lround(6.0 + travelExtra * ux)), 6, maxRx);
+        searchRy = std::clamp(static_cast<int>(std::lround(6.0 + travelExtra * uy)), 6, maxRy);
     } else {
         searchRx = std::min(12, fw / 4);
         searchRy = std::min(12, fh / 4);

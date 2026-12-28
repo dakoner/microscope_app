@@ -3911,8 +3911,13 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
     }
 
     m_currentImage = image;
-    m_currentPixmap = QPixmap::fromImage(m_currentImage);
-    updateFocusMetric(image);
+    const bool videoTabVisible = m_centerTabs->currentWidget() == m_videoLabel;
+    if (videoTabVisible || m_currentPixmap.isNull()) {
+        m_currentPixmap = QPixmap::fromImage(m_currentImage);
+    }
+    if (!m_isScanning) {
+        updateFocusMetric(image);
+    }
     updateHistogram(image);
     if (m_hasHistogramPointer)
         updateHistogramPointer(m_histogramPointer);
@@ -3966,9 +3971,13 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         updateMotionTrackingUi(false);
     }
 
-    bool videoTabVisible = m_centerTabs->currentWidget() == m_videoLabel;
-    if (!videoTabVisible && m_videoPipLabel && !m_currentPixmap.isNull()) {
-        m_videoPipLabel->setPixmap(m_currentPixmap.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
+    if (!videoTabVisible && m_videoPipLabel && !m_currentImage.isNull()) {
+        const double nowPip = monotonicNowSec();
+        if (nowPip - m_lastVideoPipUpdateTime >= 0.10) {
+            m_lastVideoPipUpdateTime = nowPip;
+            m_videoPipLabel->setPixmap(QPixmap::fromImage(
+                m_currentImage.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation)));
+        }
     }
     if (videoTabVisible) {
         refreshVideoLabel();
@@ -3992,13 +4001,13 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         m_cncState != "Home";
 
     if (m_isScanning && m_scanRecordingActive && m_scanCaptureEnabled) {
-        // Keep the live viewport overlay responsive while deferring metadata and
-        // composite stitching until a newer CNC pose brackets frameTimestampSec.
-        if (shouldUpdateMosaicOverlay) {
+        // Defer metadata and composite stitching until a newer CNC pose brackets
+        // frameTimestampSec; only draw an overlay-only update when no frame was stitched.
+        m_pendingScanFrames.push_back({image, frameTimestampSec, m_scanCaptureSegmentNumber});
+        const bool stitched = flushPendingScanFrames(false);
+        if (!stitched && shouldUpdateMosaicOverlay) {
             m_mosaicPanel->updateMosaic(image, poseX, poseY, false);
         }
-        m_pendingScanFrames.push_back({image, frameTimestampSec, m_scanCaptureSegmentNumber});
-        flushPendingScanFrames(false);
     } else if (shouldUpdateMosaicOverlay) {
         if (m_isScanning) {
             m_mosaicPanel->updateMosaic(image, poseX, poseY, false);
@@ -5570,10 +5579,10 @@ double MainWindow::resolveFrameTimestampSec(qint64 sourceTimestampMs)
     return std::min(srcSec + m_frameClockOffsetSec, arrivalSec);
 }
 
-void MainWindow::flushPendingScanFrames(bool forceAll)
+bool MainWindow::flushPendingScanFrames(bool forceAll)
 {
     if (m_pendingScanFrames.empty())
-        return;
+        return false;
 
     const double nowMonotonic = monotonicNowSec();
     const double effectiveLagSec =
@@ -5604,9 +5613,9 @@ void MainWindow::flushPendingScanFrames(bool forceAll)
 
         // Always update the live Mosaic tab on every bracketed scan frame with full priority (255)
         // so scan rows smoothly populate and overwrite any prior preview tiles.
-        // Keyframe-gate only the full-resolution 1280x1024 scan_composite.tif buffer (~10% FOV).
+        // Keyframe-gate the full-resolution 1280x1024 scan_composite.tif buffer (~25% FOV = 75% overlap).
         const double minFovMm = std::min(m_scanFovXMm, m_scanFovYMm);
-        const double keyframeStepMm = (minFovMm > 0.0) ? (minFovMm * 0.10) : 0.0;
+        const double keyframeStepMm = (minFovMm > 0.0) ? (minFovMm * 0.25) : 0.0;
         const bool isFirstInStrip = (m_scanCompositeLastSegment != item.segmentNumber);
         const bool isLastInFlush = (forceAll && m_pendingScanFrames.empty());
         const double distFromLastMm = std::hypot(poseX - m_scanCompositeLastPoseXMm,
@@ -5649,6 +5658,7 @@ void MainWindow::flushPendingScanFrames(bool forceAll)
         updateFrameStatsLabel();
         maybeUpdateMosaicPipPreview(forceAll);
     }
+    return stitchedAny;
 }
 
 void MainWindow::maybeUpdateMosaicPipPreview(bool force)
@@ -6115,9 +6125,9 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     m_scanStepX = m_scanAlongX ? 0.0 : (m_scanFovXMm * 0.75);
     m_scanStepY = m_scanAlongX ? (m_scanFovYMm * 0.75) : 0.0;
 
-    m_cncControlPanel->setStatusPollIntervalMs(m_cncControlPanel->isRemoteMode() ? 50 : 25);
+    m_cncControlPanel->setStatusPollIntervalMs(25);
     if (m_camera)
-        m_camera->setPreviewQueueDepth(4);
+        m_camera->setPreviewQueueDepth(16);
     m_cncControlPanel->sendCommand("G90");
     m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
     // Optional one-time homing at scan start (skip if per-row homing already homes before row 0).
@@ -6639,6 +6649,121 @@ void MainWindow::appendScanFrameMetadata(int imageWidth, int imageHeight,
     m_scanFrameMetadata.push_back(entry);
 }
 
+template <typename CompositeBuffer>
+static void stampFrameIntoScanCompositeBuffer(CompositeBuffer &buf,
+                                              const QImage &image,
+                                              double stageXmm,
+                                              double stageYmm)
+{
+    if (image.isNull() || !buf.isValid() || buf.scaleX <= 0.0 || buf.scaleY <= 0.0)
+        return;
+
+    const QImage source = orientScanCompositeFrame(image, buf.cameraRotationDeg);
+    if (source.isNull())
+        return;
+
+    const int srcW = source.width();
+    const int srcH = source.height();
+    if (buf.weightLutW != srcW || buf.weightLutH != srcH) {
+        buf.weightLutW = srcW;
+        buf.weightLutH = srcH;
+        buf.weightLutX.resize(static_cast<std::size_t>(srcW));
+        buf.weightLutY.resize(static_cast<std::size_t>(srcH));
+        constexpr double kPi = 3.14159265358979323846;
+        for (int x = 0; x < srcW; ++x) {
+            buf.weightLutX[static_cast<std::size_t>(x)] =
+                static_cast<std::uint16_t>(std::lround(256.0 * std::sin(kPi * (x + 0.5) / srcW)));
+        }
+        for (int y = 0; y < srcH; ++y) {
+            buf.weightLutY[static_cast<std::size_t>(y)] =
+                static_cast<std::uint16_t>(std::lround(254.0 * std::sin(kPi * (y + 0.5) / srcH)));
+        }
+    }
+
+    const double fovWidthMm = static_cast<double>(srcW) / buf.scaleX;
+    const double fovHeightMm = static_cast<double>(srcH) / buf.scaleY;
+    const double tlXmm = stageXmm - (fovWidthMm / 2.0);
+    const double tlYmm = stageYmm - (fovHeightMm / 2.0);
+
+    const int drawX = static_cast<int>(std::lround((tlXmm - buf.scanXMin) * buf.scaleX));
+    const int drawY = static_cast<int>(std::lround((tlYmm - buf.scanYMin) * buf.scaleY));
+    const QRect frameRect(drawX, drawY, srcW, srcH);
+    const QRect bufferRect(0, 0, buf.widthPx, buf.heightPx);
+    const QRect intersection = frameRect.intersected(bufferRect);
+    if (intersection.isEmpty())
+        return;
+
+    constexpr int kBlendBand = 12;
+    constexpr int kTile = CompositeBuffer::kTileSize;
+
+    const int txStart = intersection.left() / kTile;
+    const int txEnd = intersection.right() / kTile;
+    const int tyStart = intersection.top() / kTile;
+    const int tyEnd = intersection.bottom() / kTile;
+
+    const std::uint16_t *wxLut = buf.weightLutX.data();
+    const std::uint16_t *wyLut = buf.weightLutY.data();
+
+    for (int ty = tyStart; ty <= tyEnd; ++ty) {
+        const int tileOriginY = ty * kTile;
+        const int tileH = buf.tileHeight(ty);
+        const int y0 = std::max(intersection.top(), tileOriginY);
+        const int y1 = std::min(intersection.bottom(), tileOriginY + tileH - 1);
+
+        for (int tx = txStart; tx <= txEnd; ++tx) {
+            const int tileOriginX = tx * kTile;
+            const int tileW = buf.tileWidth(tx);
+            const int x0 = std::max(intersection.left(), tileOriginX);
+            const int x1 = std::min(intersection.right(), tileOriginX + tileW - 1);
+
+            auto &tileSlot = buf.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buf.tilesX) +
+                                       static_cast<std::size_t>(tx)];
+            if (!tileSlot) {
+                tileSlot = std::make_unique<typename std::remove_reference<decltype(*tileSlot)>::type>();
+                tileSlot->rgb.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH) * 3, 255);
+                tileSlot->cov.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH), 0);
+            }
+            auto &tile = *tileSlot;
+
+            for (int destY = y0; destY <= y1; ++destY) {
+                const int srcY = destY - frameRect.y();
+                const int localY = destY - tileOriginY;
+                const int wy = wyLut[srcY];
+                const uchar *srcLine = source.constScanLine(srcY);
+                std::uint8_t *destRgbLine =
+                    tile.rgb.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW) * 3;
+                std::uint8_t *covLine =
+                    tile.cov.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW);
+
+                for (int destX = x0; destX <= x1; ++destX) {
+                    const int srcX = destX - frameRect.x();
+                    const int localX = destX - tileOriginX;
+                    const int newQ = 1 + ((static_cast<int>(wxLut[srcX]) * wy + 128) >> 8);
+                    const int prevQ = covLine[localX];
+
+                    const uchar *sp = srcLine + srcX * 3;
+                    std::uint8_t *dp = destRgbLine + localX * 3;
+                    if (prevQ == 0 || newQ >= prevQ + kBlendBand) {
+                        dp[0] = sp[0];
+                        dp[1] = sp[1];
+                        dp[2] = sp[2];
+                        covLine[localX] = static_cast<std::uint8_t>(newQ);
+                    } else if (newQ > prevQ - kBlendBand) {
+                        const int alpha = ((newQ - (prevQ - kBlendBand)) * 256) / (2 * kBlendBand);
+                        const int inv = 256 - alpha;
+                        dp[0] = static_cast<std::uint8_t>((dp[0] * inv + sp[0] * alpha + 128) >> 8);
+                        dp[1] = static_cast<std::uint8_t>((dp[1] * inv + sp[1] * alpha + 128) >> 8);
+                        dp[2] = static_cast<std::uint8_t>((dp[2] * inv + sp[2] * alpha + 128) >> 8);
+                        if (newQ > prevQ) {
+                            covLine[localX] = static_cast<std::uint8_t>(newQ);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
 {
     resetScanCompositeBuffer();
@@ -6651,15 +6776,42 @@ void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
     const int widthPx = std::max(1, static_cast<int>(std::ceil((m_scanXMax - m_scanXMin) * scaleX)));
     const int heightPx = std::max(1, static_cast<int>(std::ceil((m_scanYMax - m_scanYMin) * scaleY)));
 
-    // Sparse on-demand tiled buffer: allocates only a lightweight pointer grid at scan start
-    // (zero upfront pixel allocation or page-faulting) and avoids Qt's 2 GB QImage ceiling.
+    // Sparse on-demand tiled buffer + dedicated background stamping thread so
+    // full-res Voronoi compositing & tile allocations never stall the GUI thread.
     auto buffer = std::make_shared<ScanCompositeBuffer>();
     buffer->widthPx = widthPx;
     buffer->heightPx = heightPx;
     buffer->tilesX = (widthPx + ScanCompositeBuffer::kTileSize - 1) / ScanCompositeBuffer::kTileSize;
     buffer->tilesY = (heightPx + ScanCompositeBuffer::kTileSize - 1) / ScanCompositeBuffer::kTileSize;
+    buffer->scaleX = scaleX;
+    buffer->scaleY = scaleY;
+    buffer->scanXMin = m_scanXMin;
+    buffer->scanYMin = m_scanYMin;
+    buffer->cameraRotationDeg = m_scanCameraRotationDeg;
     buffer->tiles.resize(static_cast<std::size_t>(buffer->tilesX) *
                          static_cast<std::size_t>(buffer->tilesY));
+
+    ScanCompositeBuffer *rawBuf = buffer.get();
+    buffer->stampThread = std::thread([rawBuf]() {
+        while (true) {
+            ScanCompositeStamp job;
+            {
+                std::unique_lock<std::mutex> lock(rawBuf->stampMutex);
+                rawBuf->stampCv.wait(lock, [rawBuf]() {
+                    return rawBuf->stampStop || !rawBuf->stampQueue.empty();
+                });
+                if (rawBuf->stampQueue.empty()) {
+                    if (rawBuf->stampStop) {
+                        break;
+                    }
+                    continue;
+                }
+                job = std::move(rawBuf->stampQueue.front());
+                rawBuf->stampQueue.pop_front();
+            }
+            stampFrameIntoScanCompositeBuffer(*rawBuf, job.image, job.stageXmm, job.stageYmm);
+        }
+    });
 
     m_scanCompositeBuffer = std::move(buffer);
     m_scanCompositeWidthPx = widthPx;
@@ -6696,111 +6848,11 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
     if (!m_scanCompositeBuffer || !m_scanCompositeBuffer->isValid())
         return;
 
-    const QImage source = orientScanCompositeFrame(image, m_scanCameraRotationDeg);
-    if (source.isNull())
-        return;
-
-    const int srcW = source.width();
-    const int srcH = source.height();
-    if (m_scanCompositeWeightLutW != srcW || m_scanCompositeWeightLutH != srcH) {
-        m_scanCompositeWeightLutW = srcW;
-        m_scanCompositeWeightLutH = srcH;
-        m_scanCompositeWeightLutX.resize(srcW);
-        m_scanCompositeWeightLutY.resize(srcH);
-        constexpr double kPi = 3.14159265358979323846;
-        for (int x = 0; x < srcW; ++x) {
-            m_scanCompositeWeightLutX[x] = static_cast<float>(std::sin(kPi * (x + 0.5) / srcW));
-        }
-        for (int y = 0; y < srcH; ++y) {
-            m_scanCompositeWeightLutY[y] = static_cast<float>(std::sin(kPi * (y + 0.5) / srcH));
-        }
+    {
+        std::lock_guard<std::mutex> lock(m_scanCompositeBuffer->stampMutex);
+        m_scanCompositeBuffer->stampQueue.push_back(ScanCompositeStamp{image, stageXmm, stageYmm});
     }
-
-    const double fovWidthMm = static_cast<double>(srcW) / scaleX;
-    const double fovHeightMm = static_cast<double>(srcH) / scaleY;
-    const double tlXmm = stageXmm - (fovWidthMm / 2.0);
-    const double tlYmm = stageYmm - (fovHeightMm / 2.0);
-
-    const int drawX = static_cast<int>(std::lround((tlXmm - m_scanXMin) * scaleX));
-    const int drawY = static_cast<int>(std::lround((tlYmm - m_scanYMin) * scaleY));
-    const QRect frameRect(drawX, drawY, srcW, srcH);
-    const QRect bufferRect(0, 0, m_scanCompositeWidthPx, m_scanCompositeHeightPx);
-    const QRect intersection = frameRect.intersected(bufferRect);
-    if (intersection.isEmpty())
-        return;
-
-    // Center-priority Voronoi compositing with a narrow midpoint seam blend band:
-    // preserves the sharpest, least-vignetted optical-center pixels and prevents
-    // trailing frame edges or jittered frames from blurring already-centered regions.
-    constexpr int kBlendBand = 12;
-    constexpr int kTile = ScanCompositeBuffer::kTileSize;
-    ScanCompositeBuffer &buf = *m_scanCompositeBuffer;
-
-    const int txStart = intersection.left() / kTile;
-    const int txEnd = intersection.right() / kTile;
-    const int tyStart = intersection.top() / kTile;
-    const int tyEnd = intersection.bottom() / kTile;
-
-    for (int ty = tyStart; ty <= tyEnd; ++ty) {
-        const int tileOriginY = ty * kTile;
-        const int tileH = buf.tileHeight(ty);
-        const int y0 = std::max(intersection.top(), tileOriginY);
-        const int y1 = std::min(intersection.bottom(), tileOriginY + tileH - 1);
-
-        for (int tx = txStart; tx <= txEnd; ++tx) {
-            const int tileOriginX = tx * kTile;
-            const int tileW = buf.tileWidth(tx);
-            const int x0 = std::max(intersection.left(), tileOriginX);
-            const int x1 = std::min(intersection.right(), tileOriginX + tileW - 1);
-
-            auto &tileSlot = buf.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buf.tilesX) +
-                                       static_cast<std::size_t>(tx)];
-            if (!tileSlot) {
-                tileSlot = std::make_unique<ScanCompositeTile>();
-                tileSlot->rgb.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH) * 3, 255);
-                tileSlot->cov.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH), 0);
-            }
-            ScanCompositeTile &tile = *tileSlot;
-
-            for (int destY = y0; destY <= y1; ++destY) {
-                const int srcY = destY - frameRect.y();
-                const int localY = destY - tileOriginY;
-                const float wy = m_scanCompositeWeightLutY[srcY];
-                const uchar *srcLine = source.constScanLine(srcY);
-                std::uint8_t *destRgbLine =
-                    tile.rgb.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW) * 3;
-                std::uint8_t *covLine =
-                    tile.cov.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW);
-
-                for (int destX = x0; destX <= x1; ++destX) {
-                    const int srcX = destX - frameRect.x();
-                    const int localX = destX - tileOriginX;
-                    const int newQ = std::clamp(
-                        static_cast<int>(std::lround(1.0f + 254.0f * m_scanCompositeWeightLutX[srcX] * wy)),
-                        1, 255);
-                    const int prevQ = covLine[localX];
-
-                    const uchar *sp = srcLine + srcX * 3;
-                    std::uint8_t *dp = destRgbLine + localX * 3;
-                    if (prevQ == 0 || newQ >= prevQ + kBlendBand) {
-                        dp[0] = sp[0];
-                        dp[1] = sp[1];
-                        dp[2] = sp[2];
-                        covLine[localX] = static_cast<std::uint8_t>(newQ);
-                    } else if (newQ > prevQ - kBlendBand) {
-                        const int alpha = ((newQ - (prevQ - kBlendBand)) * 256) / (2 * kBlendBand);
-                        const int inv = 256 - alpha;
-                        dp[0] = static_cast<std::uint8_t>((dp[0] * inv + sp[0] * alpha + 128) >> 8);
-                        dp[1] = static_cast<std::uint8_t>((dp[1] * inv + sp[1] * alpha + 128) >> 8);
-                        dp[2] = static_cast<std::uint8_t>((dp[2] * inv + sp[2] * alpha + 128) >> 8);
-                        if (newQ > prevQ) {
-                            covLine[localX] = static_cast<std::uint8_t>(newQ);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    m_scanCompositeBuffer->stampCv.notify_one();
 }
 
 void MainWindow::saveScanCompositeBuffer()
@@ -6808,6 +6860,7 @@ void MainWindow::saveScanCompositeBuffer()
     if (m_scanVideoOutputDir.isEmpty() || !m_scanCompositeBuffer || !m_scanCompositeBuffer->isValid())
         return;
 
+    m_scanCompositeBuffer->finishStamping(true);
     const QString outputPath = QDir(m_scanVideoOutputDir).filePath("scan_composite.tif");
     QString errorMessage;
     if (saveScanCompositeTilesAsBigTiff(*m_scanCompositeBuffer, outputPath, &errorMessage)) {
@@ -6990,6 +7043,11 @@ void MainWindow::finalizeScanRegionAsync(bool completed, bool saveComposite)
             // Free frame metadata vector on background thread.
             frames.clear();
             frames.shrink_to_fit();
+
+            if (compositeBuf) {
+                // Drain remaining queued full-res stamps on completion, or discard on cancel.
+                compositeBuf->finishStamping(saveComposite);
+            }
 
             bool compositeAttempted = false;
             bool compositeOk = false;

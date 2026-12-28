@@ -2,13 +2,16 @@
 #define MOSAICWIDGET_H
 
 #include <QWidget>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QMap>
 #include <QPointF>
+#include <QRect>
 #include <QRectF>
 #include <QScrollBar>
 #include <QPair>
 #include <QString>
+#include <QTimer>
 
 struct MosaicWaypointMarker {
     QString id;
@@ -37,7 +40,7 @@ public:
     bool deleteActiveWaypoint();
     QString activeWaypointId() const { return m_activeWaypointId; }
     void resetMosaic(int width, int height, int tileSize);
-    void updateTile(int row, int col, const QImage &image);
+    void updateTile(int row, int col, const QImage &image, const QRect &dirtyLocalRect = QRect());
     void beginUpdate();
     void endUpdate();
     QPointF widgetToImageCoords(const QPointF &widgetPos) const;
@@ -95,6 +98,8 @@ private:
     static Qt::CursorShape cursorForHandle(RectHandle handle);
 
     QMap<QPair<int,int>, QImage> m_tiles;
+    QImage m_overviewImage;
+    double m_overviewScale = 1.0;
     int m_tileSize = 32768;
     int m_totalWidth = 0;
     int m_totalHeight = 0;
@@ -136,6 +141,8 @@ private:
     bool m_updatingScrollbars = false;
     bool m_batchUpdate = false;
     bool m_hasInitializedView = false;
+    QTimer m_deferredUpdateTimer;
+    QElapsedTimer m_lastPaintTimer;
 };
 
 #endif // MOSAICWIDGET_H

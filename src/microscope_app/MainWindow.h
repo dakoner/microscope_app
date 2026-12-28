@@ -27,10 +27,12 @@
 #include <QTimer>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -258,7 +260,7 @@ private:
   bool interpolatedPoseAndVelocityAt(double timestampSec, double &xOut,
                                      double &yOut, double &vxOut,
                                      double &vyOut) const;
-  void flushPendingScanFrames(bool forceAll);
+  bool flushPendingScanFrames(bool forceAll);
   bool flushPendingLiveMosaicFrames(bool forceAll);
   void maybeUpdateMosaicPipPreview(bool force = false);
   void syncUi();
@@ -316,6 +318,7 @@ private:
   double m_serverFps = 0.0;
   double m_lastUiUpdateTime = 0.0;
   double m_lastMosaicUpdateTime = 0.0;
+  double m_lastVideoPipUpdateTime = 0.0;
   std::uint64_t m_framesReceivedCount = 0;
   std::uint64_t m_framesWrittenToMosaicCount = 0;
   QPixmap m_currentPixmap;
@@ -388,6 +391,11 @@ private:
     double m_scanRecordFpsMeasured = 0.0;
     int m_scanRecordFramesWritten = 0;
     int m_scanRecordFramesDropped = 0;
+    struct ScanCompositeStamp {
+        QImage image;
+        double stageXmm = 0.0;
+        double stageYmm = 0.0;
+    };
     struct ScanCompositeTile {
         std::vector<std::uint8_t> rgb; // tileW * tileH * 3 (RGB888, initialized to 255 = white)
         std::vector<std::uint8_t> cov; // tileW * tileH (0..255 quality, initialized to 0)
@@ -398,7 +406,26 @@ private:
         int heightPx = 0;
         int tilesX = 0;
         int tilesY = 0;
+        double scaleX = 0.0;
+        double scaleY = 0.0;
+        double scanXMin = 0.0;
+        double scanYMin = 0.0;
+        int cameraRotationDeg = 0;
         std::vector<std::unique_ptr<ScanCompositeTile>> tiles;
+
+        // Background stamping state so 1280x1024 Voronoi compositing & tile allocations
+        // never block the GUI thread during high-speed 1000 mm/min scans.
+        std::mutex stampMutex;
+        std::condition_variable stampCv;
+        std::deque<ScanCompositeStamp> stampQueue;
+        bool stampStop = false;
+        std::thread stampThread;
+        int weightLutW = 0;
+        int weightLutH = 0;
+        std::vector<std::uint16_t> weightLutX;
+        std::vector<std::uint16_t> weightLutY;
+
+        ~ScanCompositeBuffer() { finishStamping(false); }
 
         bool isValid() const { return widthPx > 0 && heightPx > 0 && !tiles.empty(); }
         int tileWidth(int tx) const
@@ -411,16 +438,26 @@ private:
             const int rem = heightPx - ty * kTileSize;
             return rem < kTileSize ? rem : kTileSize;
         }
+        void finishStamping(bool drainPending)
+        {
+            {
+                std::lock_guard<std::mutex> lock(stampMutex);
+                if (!drainPending) {
+                    stampQueue.clear();
+                }
+                stampStop = true;
+            }
+            stampCv.notify_all();
+            if (stampThread.joinable()) {
+                stampThread.join();
+            }
+        }
     };
     std::shared_ptr<ScanCompositeBuffer> m_scanCompositeBuffer;
     int m_scanCompositeWidthPx = 0;
     int m_scanCompositeHeightPx = 0;
     int m_scanCompositeSourceFrameWidthPx = 0;
     int m_scanCompositeSourceFrameHeightPx = 0;
-    int m_scanCompositeWeightLutW = 0;
-    int m_scanCompositeWeightLutH = 0;
-    QVector<float> m_scanCompositeWeightLutX;
-    QVector<float> m_scanCompositeWeightLutY;
     int m_scanCompositeLastSegment = -1;
     double m_scanCompositeLastPoseXMm = 0.0;
     double m_scanCompositeLastPoseYMm = 0.0;

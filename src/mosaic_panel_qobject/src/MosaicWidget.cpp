@@ -12,6 +12,11 @@ MosaicWidget::MosaicWidget(QWidget *parent)
 {
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+    m_deferredUpdateTimer.setSingleShot(true);
+    connect(&m_deferredUpdateTimer, &QTimer::timeout, this, [this]() {
+        m_lastPaintTimer.restart();
+        update();
+    });
 }
 
 void MosaicWidget::setupScrollbars(QScrollBar *hBar, QScrollBar *vBar)
@@ -152,6 +157,16 @@ void MosaicWidget::resetMosaic(int width, int height, int tileSize)
     m_totalHeight = height;
     m_tileSize = tileSize;
     m_tiles.clear();
+    m_overviewImage = QImage();
+    m_overviewScale = 1.0;
+    if (width > 0 && height > 0) {
+        constexpr double kMaxOverviewDim = 2048.0;
+        m_overviewScale = std::min(1.0, kMaxOverviewDim / std::max(width, height));
+        const int ovW = std::max(1, static_cast<int>(std::ceil(width * m_overviewScale)));
+        const int ovH = std::max(1, static_cast<int>(std::ceil(height * m_overviewScale)));
+        m_overviewImage = QImage(ovW, ovH, QImage::Format_RGB32);
+        m_overviewImage.fill(Qt::white);
+    }
     m_hasInitializedView = false;
     if (width > 0 && height > 0 && !rect().isEmpty()) {
         fitToWindow();
@@ -160,15 +175,43 @@ void MosaicWidget::resetMosaic(int width, int height, int tileSize)
     update();
 }
 
-void MosaicWidget::updateTile(int row, int col, const QImage &image)
+void MosaicWidget::updateTile(int row, int col, const QImage &image, const QRect &dirtyLocalRect)
 {
     m_tiles[{row, col}] = image;
+    if (!m_overviewImage.isNull() && !image.isNull() && m_overviewScale > 0.0) {
+        const QRect srcRect = dirtyLocalRect.isValid()
+            ? dirtyLocalRect.intersected(image.rect())
+            : image.rect();
+        if (!srcRect.isEmpty()) {
+            const double dstX = (col * m_tileSize + srcRect.x()) * m_overviewScale;
+            const double dstY = (row * m_tileSize + srcRect.y()) * m_overviewScale;
+            const double dstW = std::max(1.0, srcRect.width() * m_overviewScale);
+            const double dstH = std::max(1.0, srcRect.height() * m_overviewScale);
+            QPainter ovPainter(&m_overviewImage);
+            ovPainter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            ovPainter.drawImage(QRectF(dstX, dstY, dstW, dstH), image, QRectF(srcRect));
+        }
+    }
     if (!m_batchUpdate)
         update();
 }
 
 void MosaicWidget::beginUpdate() { m_batchUpdate = true; }
-void MosaicWidget::endUpdate() { m_batchUpdate = false; update(); }
+void MosaicWidget::endUpdate()
+{
+    m_batchUpdate = false;
+    // Coalesce high-rate scan/stream repaints to ~25 Hz (40 ms) while all tile data
+    // is updated on every single frame, preventing GUI-thread repaint backpressure.
+    constexpr qint64 kMinBatchRepaintMs = 40;
+    if (!m_lastPaintTimer.isValid() || m_lastPaintTimer.elapsed() >= kMinBatchRepaintMs) {
+        m_deferredUpdateTimer.stop();
+        m_lastPaintTimer.restart();
+        update();
+    } else if (!m_deferredUpdateTimer.isActive()) {
+        const int waitMs = static_cast<int>(kMinBatchRepaintMs - m_lastPaintTimer.elapsed());
+        m_deferredUpdateTimer.start(std::max(1, waitMs));
+    }
+}
 
 QPointF MosaicWidget::widgetToImageCoords(const QPointF &widgetPos) const
 {
@@ -351,15 +394,21 @@ QPixmap MosaicWidget::createViewportPreview(const QSize &size) const
     painter.scale(scale, scale);
     painter.fillRect(QRectF(0, 0, m_totalWidth, m_totalHeight), Qt::white);
 
-    for (auto it = m_tiles.constBegin(); it != m_tiles.constEnd(); ++it) {
-        int row = it.key().first;
-        int col = it.key().second;
-        int x = col * m_tileSize;
-        int y = row * m_tileSize;
-        QRectF tileRect(x, y, it.value().width(), it.value().height());
-        if (!tileRect.intersects(visibleImage))
-            continue;
-        painter.drawImage(x, y, it.value());
+    if (!m_overviewImage.isNull() && scale <= m_overviewScale * 1.15) {
+        painter.drawImage(QRectF(0, 0, m_totalWidth, m_totalHeight), m_overviewImage);
+    } else if (m_tileSize > 0) {
+        const int colMin = std::max(0, static_cast<int>(std::floor(visibleImage.left() / m_tileSize)));
+        const int colMax = static_cast<int>(std::floor(visibleImage.right() / m_tileSize));
+        const int rowMin = std::max(0, static_cast<int>(std::floor(visibleImage.top() / m_tileSize)));
+        const int rowMax = static_cast<int>(std::floor(visibleImage.bottom() / m_tileSize));
+        for (int r = rowMin; r <= rowMax; ++r) {
+            for (int c = colMin; c <= colMax; ++c) {
+                auto it = m_tiles.constFind({r, c});
+                if (it != m_tiles.constEnd()) {
+                    painter.drawImage(c * m_tileSize, r * m_tileSize, it.value());
+                }
+            }
+        }
     }
 
     for (const auto &r : m_selectedRects) {
@@ -481,15 +530,25 @@ void MosaicWidget::paintEvent(QPaintEvent *)
         const double visRight = std::min(static_cast<double>(m_totalWidth), visibleImage.right());
         const double visBottom = std::min(static_cast<double>(m_totalHeight), visibleImage.bottom());
 
-        for (auto it = m_tiles.constBegin(); it != m_tiles.constEnd(); ++it) {
-            int row = it.key().first;
-            int col = it.key().second;
-            int x = col * m_tileSize;
-            int y = row * m_tileSize;
-            QRectF tileRect(x, y, it.value().width(), it.value().height());
-            if (!tileRect.intersects(visibleImage))
-                continue;
-            painter.drawImage(x, y, it.value());
+        if (!m_overviewImage.isNull() && m_zoomFactor <= m_overviewScale * 1.15) {
+            // O(1) zoomed-out draw using the incrementally maintained overview mipmap
+            // instead of CPU-downscaling hundreds of full 512x512 tiles every frame.
+            painter.drawImage(QRectF(0, 0, m_totalWidth, m_totalHeight), m_overviewImage);
+        } else if (m_tileSize > 0) {
+            painter.fillRect(QRectF(visLeft, visTop, std::max(0.0, visRight - visLeft),
+                                    std::max(0.0, visBottom - visTop)), Qt::white);
+            const int colMin = std::max(0, static_cast<int>(std::floor(visLeft / m_tileSize)));
+            const int colMax = static_cast<int>(std::floor(visRight / m_tileSize));
+            const int rowMin = std::max(0, static_cast<int>(std::floor(visTop / m_tileSize)));
+            const int rowMax = static_cast<int>(std::floor(visBottom / m_tileSize));
+            for (int r = rowMin; r <= rowMax; ++r) {
+                for (int c = colMin; c <= colMax; ++c) {
+                    auto it = m_tiles.constFind({r, c});
+                    if (it != m_tiles.constEnd()) {
+                        painter.drawImage(c * m_tileSize, r * m_tileSize, it.value());
+                    }
+                }
+            }
         }
 
         // Selected rects (pink; active selection slightly brighter)
