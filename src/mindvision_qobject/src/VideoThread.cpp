@@ -2,6 +2,7 @@
 #include "MindVisionCamera.h"
 #include <QDebug>
 #include <QDateTime>
+#include <QProcess>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,39 @@ QByteArray shellQuote(const QString &s)
     quoted += "'";
     return quoted;
 #endif
+}
+
+bool isNvencYuv444Available()
+{
+    static const bool available = []() {
+        const QByteArray overrideEnv = qgetenv("MICROSCOPE_VIDEO_ENCODER").trimmed().toLower();
+        if (overrideEnv == "libx264" || overrideEnv == "cpu") {
+            return false;
+        }
+        if (overrideEnv == "nvenc" || overrideEnv == "h264_nvenc") {
+            return true;
+        }
+        QProcess proc;
+        proc.start(QStringLiteral("ffmpeg"), {
+            QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+            QStringLiteral("-f"), QStringLiteral("lavfi"),
+            QStringLiteral("-i"), QStringLiteral("color=c=black:s=256x256:d=0.04"),
+            QStringLiteral("-frames:v"), QStringLiteral("1"),
+            QStringLiteral("-c:v"), QStringLiteral("h264_nvenc"),
+            QStringLiteral("-preset"), QStringLiteral("p4"),
+            QStringLiteral("-rc"), QStringLiteral("constqp"),
+            QStringLiteral("-qp"), QStringLiteral("12"),
+            QStringLiteral("-pix_fmt"), QStringLiteral("yuv444p"),
+            QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")
+        });
+        if (!proc.waitForFinished(3000)) {
+            proc.kill();
+            proc.waitForFinished(500);
+            return false;
+        }
+        return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    }();
+    return available;
 }
 
 } // namespace
@@ -165,7 +199,13 @@ void VideoThread::run()
     QString filename = m_filename;
     m_mutex.unlock();
 
-    qDebug() << "VideoThread: Starting ffmpeg to write mkv to" << filename
+    const bool useNvenc = isNvencYuv444Available();
+    const QByteArray encoderArgs = useNvenc
+        ? QByteArrayLiteral(" -c:v h264_nvenc -preset p4 -rc constqp -qp 12 -pix_fmt yuv444p")
+        : QByteArrayLiteral(" -c:v libx264 -preset ultrafast -threads 8 -crf 12 -pix_fmt yuv444p");
+
+    qDebug() << "VideoThread: Starting ffmpeg (" << (useNvenc ? "h264_nvenc" : "libx264")
+             << ") to write mkv to" << filename
              << "size" << width << "x" << height << "fps" << fps;
 
     // Redirect ffmpeg output to a log file next to the video file
@@ -176,8 +216,8 @@ void VideoThread::run()
         " -s " + QByteArray::number(width) + "x" + QByteArray::number(height) +
         " -pix_fmt rgb24"
         " -r " + QByteArray::number(fps, 'f', 6) +
-        " -i pipe:0"
-        " -c:v libx264 -preset veryfast -crf 12"
+        " -i pipe:0" +
+        encoderArgs +
         " " + shellQuote(filename) +
         " >" + shellQuote(logPath) + " 2>&1";
 
@@ -192,6 +232,8 @@ void VideoThread::run()
         qDebug() << "VideoThread: Failed to popen ffmpeg:" << ::strerror(errno);
         return;
     }
+    // Use a 4 MiB stdio pipe buffer (~1 full 1280x1024 RGB24 frame) to avoid small-chunk syscalls.
+    ::setvbuf(pipe, nullptr, _IOFBF, 4 * 1024 * 1024);
 
     bool failed = false;
     while (!failed) {
@@ -227,7 +269,9 @@ void VideoThread::run()
             QImage img = m_queue.dequeue();
             m_mutex.unlock();
 
-            const QImage converted = img.convertToFormat(QImage::Format_RGB888);
+            const QImage converted = (img.format() == QImage::Format_RGB888)
+                ? img
+                : img.convertToFormat(QImage::Format_RGB888);
 
             if (converted.width() != width || converted.height() != height) {
                 qDebug() << "VideoThread: Dropping frame with unexpected size"
@@ -237,11 +281,19 @@ void VideoThread::run()
             }
 
             const std::size_t rowBytes = static_cast<std::size_t>(converted.width()) * 3;
-            for (int y = 0; y < converted.height(); ++y) {
-                if (::fwrite(converted.constScanLine(y), 1, rowBytes, pipe) != rowBytes) {
+            if (static_cast<std::size_t>(converted.bytesPerLine()) == rowBytes) {
+                const std::size_t totalBytes = rowBytes * static_cast<std::size_t>(converted.height());
+                if (::fwrite(converted.constBits(), 1, totalBytes, pipe) != totalBytes) {
                     qDebug() << "VideoThread: fwrite failed:" << ::strerror(errno);
                     failed = true;
-                    break;
+                }
+            } else {
+                for (int y = 0; y < converted.height(); ++y) {
+                    if (::fwrite(converted.constScanLine(y), 1, rowBytes, pipe) != rowBytes) {
+                        qDebug() << "VideoThread: fwrite failed:" << ::strerror(errno);
+                        failed = true;
+                        break;
+                    }
                 }
             }
 

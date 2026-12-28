@@ -100,14 +100,38 @@ ScanConfigPanel::ScanConfigPanel(QWidget *parent)
     layout->addWidget(m_homeXCheckbox);
     layout->addWidget(m_homeYCheckbox);
 
-    // Feedrate
-    auto *feedLayout = new QHBoxLayout;
-    feedLayout->addWidget(new QLabel("Scan Feedrate:"));
-    m_scanFeedrateInput = new QSpinBox;
-    m_scanFeedrateInput->setRange(1, 1000);
+    // Feedrates & strip overlap
+    auto *scanParamsForm = new QFormLayout;
+    scanParamsForm->setContentsMargins(0, 0, 0, 0);
+    scanParamsForm->setSpacing(4);
+
+    m_scanFeedrateInput = new QSpinBox(this);
+    m_scanFeedrateInput->setObjectName(QStringLiteral("m_scanFeedrateInput"));
+    m_scanFeedrateInput->setRange(1, 3000);
+    m_scanFeedrateInput->setSuffix(QStringLiteral(" mm/min"));
     m_scanFeedrateInput->setValue(100);
-    feedLayout->addWidget(m_scanFeedrateInput);
-    layout->addLayout(feedLayout);
+    m_scanFeedrateInput->setToolTip("Feedrate during active image capture along each strip.");
+    scanParamsForm->addRow("Scan Feedrate:", m_scanFeedrateInput);
+
+    m_returnFeedrateInput = new QSpinBox(this);
+    m_returnFeedrateInput->setObjectName(QStringLiteral("m_returnFeedrateInput"));
+    m_returnFeedrateInput->setRange(1, 3000);
+    m_returnFeedrateInput->setSuffix(QStringLiteral(" mm/min"));
+    m_returnFeedrateInput->setValue(1500);
+    m_returnFeedrateInput->setToolTip(
+        "Feedrate for non-capture approach and return moves between strips (keep at 1500-2000 mm/min to avoid skipping steps).");
+    scanParamsForm->addRow("Return Feedrate:", m_returnFeedrateInput);
+
+    m_stripOverlapInput = new QSpinBox(this);
+    m_stripOverlapInput->setObjectName(QStringLiteral("m_stripOverlapInput"));
+    m_stripOverlapInput->setRange(5, 60);
+    m_stripOverlapInput->setSuffix(QStringLiteral(" %"));
+    m_stripOverlapInput->setValue(30);
+    m_stripOverlapInput->setToolTip(
+        "Percentage of camera FOV overlapped between adjacent scan strips (30-35% improves cross-strip registration).");
+    scanParamsForm->addRow("Strip Overlap:", m_stripOverlapInput);
+
+    layout->addLayout(scanParamsForm);
 
     // Status
     m_statusLabel = new QLabel("Status: Idle");
@@ -341,6 +365,8 @@ void ScanConfigPanel::scanStarted()
     m_radioOneWay->setEnabled(false);
     m_radioSerpentine->setEnabled(false);
     m_scanFeedrateInput->setEnabled(false);
+    m_returnFeedrateInput->setEnabled(false);
+    m_stripOverlapInput->setEnabled(false);
     m_cancelButton->setEnabled(true);
     updateWaypointRectControls();
     updateStatus("Scan started...");
@@ -357,7 +383,9 @@ void ScanConfigPanel::onStartClicked()
                          m_scanFeedrateInput->value(),
                          m_homeXAtStartCheckbox->isChecked(),
                          m_homeYAtStartCheckbox->isChecked(),
-                         m_radioScanXRows->isChecked());
+                         m_radioScanXRows->isChecked(),
+                         m_returnFeedrateInput->value(),
+                         m_stripOverlapInput->value());
 }
 
 void ScanConfigPanel::scanFinished(bool /* success */)
@@ -374,6 +402,8 @@ void ScanConfigPanel::scanFinished(bool /* success */)
     m_radioOneWay->setEnabled(true);
     m_radioSerpentine->setEnabled(true);
     m_scanFeedrateInput->setEnabled(true);
+    m_returnFeedrateInput->setEnabled(true);
+    m_stripOverlapInput->setEnabled(true);
     updateWaypointRectControls();
 }
 

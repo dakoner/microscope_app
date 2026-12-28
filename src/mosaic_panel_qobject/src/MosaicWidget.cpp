@@ -160,7 +160,7 @@ void MosaicWidget::resetMosaic(int width, int height, int tileSize)
     m_overviewImage = QImage();
     m_overviewScale = 1.0;
     if (width > 0 && height > 0) {
-        constexpr double kMaxOverviewDim = 2048.0;
+        constexpr double kMaxOverviewDim = 3072.0;
         m_overviewScale = std::min(1.0, kMaxOverviewDim / std::max(width, height));
         const int ovW = std::max(1, static_cast<int>(std::ceil(width * m_overviewScale)));
         const int ovH = std::max(1, static_cast<int>(std::ceil(height * m_overviewScale)));
@@ -188,7 +188,7 @@ void MosaicWidget::updateTile(int row, int col, const QImage &image, const QRect
             const double dstW = std::max(1.0, srcRect.width() * m_overviewScale);
             const double dstH = std::max(1.0, srcRect.height() * m_overviewScale);
             QPainter ovPainter(&m_overviewImage);
-            ovPainter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            ovPainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
             ovPainter.drawImage(QRectF(dstX, dstY, dstW, dstH), image, QRectF(srcRect));
         }
     }
@@ -200,9 +200,9 @@ void MosaicWidget::beginUpdate() { m_batchUpdate = true; }
 void MosaicWidget::endUpdate()
 {
     m_batchUpdate = false;
-    // Coalesce high-rate scan/stream repaints to ~25 Hz (40 ms) while all tile data
+    // Coalesce high-rate scan/stream repaints to ~30 Hz (33 ms) while all tile data
     // is updated on every single frame, preventing GUI-thread repaint backpressure.
-    constexpr qint64 kMinBatchRepaintMs = 40;
+    constexpr qint64 kMinBatchRepaintMs = 33;
     if (!m_lastPaintTimer.isValid() || m_lastPaintTimer.elapsed() >= kMinBatchRepaintMs) {
         m_deferredUpdateTimer.stop();
         m_lastPaintTimer.restart();
@@ -394,8 +394,10 @@ QPixmap MosaicWidget::createViewportPreview(const QSize &size) const
     painter.scale(scale, scale);
     painter.fillRect(QRectF(0, 0, m_totalWidth, m_totalHeight), Qt::white);
 
-    if (!m_overviewImage.isNull() && scale <= m_overviewScale * 1.15) {
+    if (!m_overviewImage.isNull() && scale <= m_overviewScale * 0.90) {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
         painter.drawImage(QRectF(0, 0, m_totalWidth, m_totalHeight), m_overviewImage);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
     } else if (m_tileSize > 0) {
         const int colMin = std::max(0, static_cast<int>(std::floor(visibleImage.left() / m_tileSize)));
         const int colMax = static_cast<int>(std::floor(visibleImage.right() / m_tileSize));
@@ -530,10 +532,12 @@ void MosaicWidget::paintEvent(QPaintEvent *)
         const double visRight = std::min(static_cast<double>(m_totalWidth), visibleImage.right());
         const double visBottom = std::min(static_cast<double>(m_totalHeight), visibleImage.bottom());
 
-        if (!m_overviewImage.isNull() && m_zoomFactor <= m_overviewScale * 1.15) {
+        if (!m_overviewImage.isNull() && m_zoomFactor <= m_overviewScale * 0.90) {
             // O(1) zoomed-out draw using the incrementally maintained overview mipmap
-            // instead of CPU-downscaling hundreds of full 512x512 tiles every frame.
+            // with smooth filtering; switches to full-res tiles before 1:1 upscale.
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
             painter.drawImage(QRectF(0, 0, m_totalWidth, m_totalHeight), m_overviewImage);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
         } else if (m_tileSize > 0) {
             painter.fillRect(QRectF(visLeft, visTop, std::max(0.0, visRight - visLeft),
                                     std::max(0.0, visBottom - visTop)), Qt::white);

@@ -266,9 +266,12 @@ void MosaicPanel::updateMosaic(const QImage &cameraFrame, double cncXMm, double 
 
     if (!stitchFrame) {
         m_displayWidget->endUpdate();
-        m_positionLabel->setText(QString("CNC: %1 mm, %2 mm")
-                                     .arg(cncXMm, 0, 'f', 1)
-                                     .arg(cncYMm, 0, 'f', 1));
+        if (!m_posLabelTimer.isValid() || m_posLabelTimer.elapsed() >= 100) {
+            m_posLabelTimer.restart();
+            m_positionLabel->setText(QString("CNC: %1 mm, %2 mm")
+                                         .arg(cncXMm, 0, 'f', 1)
+                                         .arg(cncYMm, 0, 'f', 1));
+        }
         return;
     }
 
@@ -337,9 +340,12 @@ void MosaicPanel::updateMosaic(const QImage &cameraFrame, double cncXMm, double 
 
     m_displayWidget->endUpdate();
 
-    m_positionLabel->setText(QString("CNC: %1 mm, %2 mm")
-                                 .arg(cncXMm, 0, 'f', 1)
-                                 .arg(cncYMm, 0, 'f', 1));
+    if (!m_posLabelTimer.isValid() || m_posLabelTimer.elapsed() >= 100) {
+        m_posLabelTimer.restart();
+        m_positionLabel->setText(QString("CNC: %1 mm, %2 mm")
+                                     .arg(cncXMm, 0, 'f', 1)
+                                     .arg(cncYMm, 0, 'f', 1));
+    }
 }
 
 QPixmap MosaicPanel::createPreview(const QSize &size) const
@@ -435,7 +441,7 @@ bool MosaicPanel::alignFrameToMosaic(const QImage &scaledFrame, int nominalDrawX
         const double ux = std::abs(velXMmPerSec) / speed;
         const double uy = std::abs(velYMmPerSec) / speed;
         // Tight lag-compensated search window (~+/-20 mosaic px = +/-133 camera px along motion)
-        // keeps per-frame optical alignment under ~1 ms at 1000 mm/min.
+        // keeps per-frame optical alignment under ~1 ms during manual live moves.
         const double travelExtra = std::clamp(8.0 + 0.75 * speed, 8.0, 20.0);
         const int maxRx = std::min(24, fw / 4);
         const int maxRy = std::min(24, fh / 4);

@@ -40,17 +40,21 @@ public:
     bool scanHomeX() const { return m_homeXCheckbox->isChecked(); }
     bool scanHomeY() const { return m_homeYCheckbox->isChecked(); }
     int scanFeedrate() const { return m_scanFeedrateInput->value(); }
+    int returnFeedrate() const { return m_returnFeedrateInput->value(); }
+    int stripOverlapPercent() const { return m_stripOverlapInput->value(); }
 
 public slots:
     void updateStatus(const QString &status);
     void updateProgress(int current, int total);
 
 signals:
-    // areas, homeX, homeY, isSerpentine, scanFeedrate, homeXAtStart, homeYAtStart, scanXRows
+    // areas, homeX, homeY, isSerpentine, scanFeedrate, homeXAtStart, homeYAtStart,
+    // scanXRows, returnFeedrate, stripOverlapPercent
     void startScanSignal(const QVector<QRectF> &areas, bool homeX, bool homeY,
                          bool serpentine, int feedrate,
                          bool homeXAtStart, bool homeYAtStart,
-                         bool scanXRows);
+                         bool scanXRows, int returnFeedrate,
+                         int stripOverlapPercent);
     void cancelScanSignal();
     void scanAreaFromWaypointsRequested(const QRectF &areaMm, bool append);
 
@@ -79,6 +83,8 @@ private:
     QCheckBox *m_homeXCheckbox = nullptr;
     QCheckBox *m_homeYCheckbox = nullptr;
     QSpinBox *m_scanFeedrateInput = nullptr;
+    QSpinBox *m_returnFeedrateInput = nullptr;
+    QSpinBox *m_stripOverlapInput = nullptr;
     QLabel *m_statusLabel = nullptr;
     QProgressBar *m_progressBar = nullptr;
     QPushButton *m_startButton = nullptr;

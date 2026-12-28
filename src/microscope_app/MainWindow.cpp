@@ -925,11 +925,28 @@ MainWindow::MainWindow(QWidget *parent)
     // Camera frame signal – connect to frameReady
     connect(m_camera, &MindVisionCamera::frameReady, this,
             [this](QImage image, qint64 ts) {
-        if (m_microscopeInverted && !image.isNull()) {
-            image = image.mirrored(false, true);
-        }
-
         if (!image.isNull()) {
+            // In-place vertical flip for inverted microscope mode avoids allocating a
+            // fresh 3.9 MB QImage on the GUI thread at 100-210 FPS.
+            if (m_microscopeInverted) {
+                const int h = image.height();
+                const int bpl = image.bytesPerLine();
+                if (h > 1 && bpl > 0) {
+                    static thread_local std::vector<uchar> flipRowBuf;
+                    if (static_cast<int>(flipRowBuf.size()) < bpl) {
+                        flipRowBuf.resize(static_cast<std::size_t>(bpl));
+                    }
+                    uchar *bits = image.bits();
+                    for (int y = 0; y < h / 2; ++y) {
+                        uchar *top = bits + static_cast<std::size_t>(y) * static_cast<std::size_t>(bpl);
+                        uchar *bot = bits + static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(bpl);
+                        std::memcpy(flipRowBuf.data(), top, static_cast<std::size_t>(bpl));
+                        std::memcpy(top, bot, static_cast<std::size_t>(bpl));
+                        std::memcpy(bot, flipRowBuf.data(), static_cast<std::size_t>(bpl));
+                    }
+                }
+            }
+
             const double nowMono = monotonicNowSec();
             const bool needRawCache = m_lastRawFrame.isNull() || (nowMono - m_lastRawFrameCacheSec) >= 0.25;
             if (!m_usingHardwareWb) {
@@ -3685,8 +3702,8 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
         return mcpJsonResult(false, "Scan region needs x_max > x_min and y_max > y_min.");
 
     const int scanFeedrate = feedrate.value_or(m_scanPanel ? m_scanPanel->scanFeedrate() : 100);
-    if (scanFeedrate < 1 || scanFeedrate > 1000)
-        return mcpJsonResult(false, "Scan feedrate must be between 1 and 1000 mm/min.");
+    if (scanFeedrate < 1 || scanFeedrate > 3000)
+        return mcpJsonResult(false, "Scan feedrate must be between 1 and 3000 mm/min.");
 
     const double stageW = m_stageSettings.value("stage_width_mm").toDouble();
     const double stageH = m_stageSettings.value("stage_height_mm").toDouble();
@@ -3709,8 +3726,11 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
     const bool useHomeXAtStart = m_scanPanel ? m_scanPanel->scanHomeXAtStart() : false;
     const bool useHomeYAtStart = m_scanPanel ? m_scanPanel->scanHomeYAtStart() : false;
     const bool useScanAlongX = m_scanPanel ? m_scanPanel->scanXRows() : false;
+    const int useReturnFeedrate = m_scanPanel ? m_scanPanel->returnFeedrate() : 1500;
+    const int useStripOverlapPct = m_scanPanel ? m_scanPanel->stripOverlapPercent() : 30;
     startScan(areas, useHomeX, useHomeY, useSerpentine, scanFeedrate,
-              useHomeXAtStart, useHomeYAtStart, useScanAlongX);
+              useHomeXAtStart, useHomeYAtStart, useScanAlongX,
+              useReturnFeedrate, useStripOverlapPct);
     if (!m_isScanning)
         return mcpJsonResult(false, "The scan could not be started. Check the stage connection and log.");
 
@@ -3718,6 +3738,8 @@ std::string MainWindow::mcpStartScanJson(double xMin, double yMin, double xMax, 
                          QJsonObject{{"region_mm", QJsonObject{{"x_min", xMin}, {"y_min", yMin},
                                                                {"x_max", xMax}, {"y_max", yMax}}},
                                      {"feedrate_mm_min", scanFeedrate},
+                                     {"return_feedrate_mm_min", useReturnFeedrate},
+                                     {"strip_overlap_percent", useStripOverlapPct},
                                      {"serpentine", useSerpentine},
                                      {"home_x", useHomeX},
                                      {"home_y", useHomeY},
@@ -3912,7 +3934,16 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
 
     m_currentImage = image;
     const bool videoTabVisible = m_centerTabs->currentWidget() == m_videoLabel;
-    if (videoTabVisible || m_currentPixmap.isNull()) {
+    bool shouldRefreshVideoTab = videoTabVisible;
+    if (videoTabVisible && m_isScanning) {
+        const double nowVid = monotonicNowSec();
+        if (nowVid - m_lastVideoTabScanRefreshSec < 0.033) {
+            shouldRefreshVideoTab = false;
+        } else {
+            m_lastVideoTabScanRefreshSec = nowVid;
+        }
+    }
+    if (shouldRefreshVideoTab || m_currentPixmap.isNull()) {
         m_currentPixmap = QPixmap::fromImage(m_currentImage);
     }
     if (!m_isScanning) {
@@ -3928,7 +3959,7 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
         setTrackingPausedForJog(false);
     }
 
-    if (m_motionTrackActive && !m_trackingPausedForJog) {
+    if (m_motionTrackActive && !m_trackingPausedForJog && !m_isScanning) {
         bool stageMoved = false;
         QPointF stageImageShiftPx(0.0, 0.0);
         if (m_cncState == QLatin1String("Jog") ||
@@ -3973,13 +4004,14 @@ void MainWindow::updateFrame(QImage image, double frameTimestampSec)
 
     if (!videoTabVisible && m_videoPipLabel && !m_currentImage.isNull()) {
         const double nowPip = monotonicNowSec();
-        if (nowPip - m_lastVideoPipUpdateTime >= 0.10) {
+        const double pipMinInterval = m_isScanning ? 0.066 : 0.033;
+        if (nowPip - m_lastVideoPipUpdateTime >= pipMinInterval) {
             m_lastVideoPipUpdateTime = nowPip;
             m_videoPipLabel->setPixmap(QPixmap::fromImage(
                 m_currentImage.scaled(m_videoPipLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation)));
         }
     }
-    if (videoTabVisible) {
+    if (shouldRefreshVideoTab) {
         refreshVideoLabel();
     }
 
@@ -4064,6 +4096,11 @@ void MainWindow::updateFocusMetric(const QImage &image)
 
 void MainWindow::updateFrameStatsLabel()
 {
+    const double nowMono = monotonicNowSec();
+    if ((nowMono - m_lastFrameStatsUpdateSec) < 0.10) {
+        return;
+    }
+    m_lastFrameStatsUpdateSec = nowMono;
     if (m_framesReceivedLabel) {
         m_framesReceivedLabel->setText(QString("Camera Frames: %1").arg(m_framesReceivedCount));
     }
@@ -5585,8 +5622,10 @@ bool MainWindow::flushPendingScanFrames(bool forceAll)
         return false;
 
     const double nowMonotonic = monotonicNowSec();
-    const double effectiveLagSec =
-        (std::abs(m_scanPoseLagSec) > 1e-6) ? m_scanPoseLagSec : m_autoLivePoseLagSec;
+    // Use a strictly constant pose lag across every strip of a scan (m_scanPoseLagSec, default 0).
+    // Never feed live m_autoLivePoseLagSec into scan poses: any strip-to-strip lag drift
+    // directly shifts consecutive strips along the scan axis by speed * deltaLag.
+    const double effectiveLagSec = m_scanPoseLagSec;
     bool stitchedAny = false;
 
     while (!m_pendingScanFrames.empty()) {
@@ -5611,42 +5650,43 @@ bool MainWindow::flushPendingScanFrames(bool forceAll)
         appendScanFrameMetadata(item.image.width(), item.image.height(),
                                 item.frameTimestampSec, poseX, poseY, item.segmentNumber);
 
-        // Always update the live Mosaic tab on every bracketed scan frame with full priority (255)
-        // so scan rows smoothly populate and overwrite any prior preview tiles.
-        // Keyframe-gate the full-resolution 1280x1024 scan_composite.tif buffer (~25% FOV = 75% overlap).
         const double minFovMm = std::min(m_scanFovXMm, m_scanFovYMm);
         const double keyframeStepMm = (minFovMm > 0.0) ? (minFovMm * 0.25) : 0.0;
         const bool isFirstInStrip = (m_scanCompositeLastSegment != item.segmentNumber);
         const bool isLastInFlush = (forceAll && m_pendingScanFrames.empty());
-        const double distFromLastMm = std::hypot(poseX - m_scanCompositeLastPoseXMm,
-                                                 poseY - m_scanCompositeLastPoseYMm);
+
+        const double distFromLastCompMm = std::hypot(poseX - m_scanCompositeLastPoseXMm,
+                                                     poseY - m_scanCompositeLastPoseYMm);
         const bool shouldStampComposite =
-            isFirstInStrip || isLastInFlush || keyframeStepMm <= 0.0 || distFromLastMm >= keyframeStepMm;
+            isFirstInStrip || isLastInFlush || keyframeStepMm <= 0.0 || distFromLastCompMm >= keyframeStepMm;
 
-        const double speedMmPerSec = std::hypot(vx, vy);
-        QPointF alignedShiftMm(0.0, 0.0);
-        if (m_mosaicPanel) {
-            const bool doOpticalAlign = !isFirstInStrip && speedMmPerSec >= 1.5;
-            m_mosaicPanel->updateMosaic(item.image, poseX, poseY, true, 255,
-                                        doOpticalAlign, vx, vy, &alignedShiftMm);
+        // Distance/time-gate live MosaicPanel stamping at 100-210 FPS (~8% FOV step = ~92% overlap,
+        // or >= 33 ms, or strip start/end / composite keyframe) while scan_capture.mkv &
+        // scan_metadata.json keep every camera frame.
+        // Stamp scans directly at constant-lag interpolated CNC poses (no per-frame optical
+        // ZNCC warping during active scans, which can false-lock on periodic halftone/bar patterns).
+        const double mosaicStepMm = (minFovMm > 0.0) ? (minFovMm * 0.08) : 0.0;
+        const bool isFirstMosaicInStrip = (m_scanMosaicLastSegment != item.segmentNumber);
+        const double distFromLastMosaicMm = std::hypot(poseX - m_scanMosaicLastPoseXMm,
+                                                       poseY - m_scanMosaicLastPoseYMm);
+        const bool shouldUpdateLiveMosaic =
+            isFirstMosaicInStrip || shouldStampComposite || isLastInFlush ||
+            mosaicStepMm <= 0.0 || distFromLastMosaicMm >= mosaicStepMm ||
+            (nowMonotonic - m_scanMosaicLastStampSec) >= 0.033;
+
+        if (m_mosaicPanel && shouldUpdateLiveMosaic) {
+            m_mosaicPanel->updateMosaic(item.image, poseX, poseY, true, 255, false);
+            m_scanMosaicLastSegment = item.segmentNumber;
+            m_scanMosaicLastPoseXMm = poseX;
+            m_scanMosaicLastPoseYMm = poseY;
+            m_scanMosaicLastStampSec = nowMonotonic;
         }
-        const double alignedX = poseX + alignedShiftMm.x();
-        const double alignedY = poseY + alignedShiftMm.y();
+
         if (shouldStampComposite) {
-            updateScanCompositeBuffer(item.image, alignedX, alignedY);
+            updateScanCompositeBuffer(item.image, poseX, poseY);
             m_scanCompositeLastSegment = item.segmentNumber;
-            m_scanCompositeLastPoseXMm = alignedX;
-            m_scanCompositeLastPoseYMm = alignedY;
-        }
-
-        if (std::abs(m_scanPoseLagSec) <= 1e-6 &&
-            speedMmPerSec >= 1.5 &&
-            std::hypot(alignedShiftMm.x(), alignedShiftMm.y()) > 1e-5) {
-            const double shiftAlongV =
-                (alignedShiftMm.x() * vx + alignedShiftMm.y() * vy) / speedMmPerSec;
-            const double lagObs = std::clamp(effectiveLagSec - shiftAlongV / speedMmPerSec,
-                                             0.0, 0.15);
-            m_autoLivePoseLagSec += 0.15 * (lagObs - m_autoLivePoseLagSec);
+            m_scanCompositeLastPoseXMm = poseX;
+            m_scanCompositeLastPoseYMm = poseY;
         }
 
         m_lastMosaicUpdateTime = nowSec();
@@ -6083,7 +6123,9 @@ void MainWindow::onMosaicScanRequested(double xMin, double yMin, double xMax, do
 void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
                             bool serpentine, int feedrate,
                             bool homeXAtStart, bool homeYAtStart,
-                            bool scanAlongX)
+                            bool scanAlongX,
+                            int returnFeedrate,
+                            int stripOverlapPercent)
 {
     clearKeyboardJog();
     if (!m_cncControlPanel || areas.isEmpty()) return;
@@ -6104,7 +6146,9 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     m_scanHomeY = homeY;
     m_scanSerpentine = serpentine;
     m_scanAlongX = scanAlongX;
-    m_scanFeedrate = feedrate;
+    m_scanFeedrate = std::clamp(feedrate, 1, 3000);
+    m_scanReturnFeedrate = std::clamp(returnFeedrate, 1, 3000);
+    m_scanStripOverlapPct = std::clamp(stripOverlapPercent, 5, 60);
     m_isScanning = true;
     // The scan owns the stage, so the Z axis is not available for focusing.
     if (m_cncControlPanel)
@@ -6122,14 +6166,15 @@ void MainWindow::startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
     const int orientedH = axesSwapped ? imgW : imgH;
     m_scanFovXMm = orientedW / scanScaleXPxPerMm();
     m_scanFovYMm = orientedH / scanScaleYPxPerMm();
-    m_scanStepX = m_scanAlongX ? 0.0 : (m_scanFovXMm * 0.75);
-    m_scanStepY = m_scanAlongX ? (m_scanFovYMm * 0.75) : 0.0;
+    const double stepFraction = 1.0 - (static_cast<double>(m_scanStripOverlapPct) / 100.0);
+    m_scanStepX = m_scanAlongX ? 0.0 : (m_scanFovXMm * stepFraction);
+    m_scanStepY = m_scanAlongX ? (m_scanFovYMm * stepFraction) : 0.0;
 
     m_cncControlPanel->setStatusPollIntervalMs(25);
     if (m_camera)
-        m_camera->setPreviewQueueDepth(16);
+        m_camera->setPreviewQueueDepth(32);
     m_cncControlPanel->sendCommand("G90");
-    m_cncControlPanel->sendCommand(QString("F%1").arg(std::max(1, m_cncControlPanel->feedrate())));
+    m_cncControlPanel->sendCommand(QString("F%1").arg(m_scanReturnFeedrate));
     // Optional one-time homing at scan start (skip if per-row homing already homes before row 0).
     if (homeXAtStart && !homeX) {
         log("Homing X at start of scan...");
@@ -6154,7 +6199,7 @@ void MainWindow::scanNextRow()
 {
     if (!m_isScanning || !m_cncControlPanel) return;
 
-    const int travelFeedrate = std::max(1, m_cncControlPanel->feedrate());
+    const int travelFeedrate = std::max(1, m_scanReturnFeedrate);
 
     if (m_scanAlongX) {
         // X-row scanning: scan along X for each Y-row
@@ -6442,11 +6487,14 @@ bool MainWindow::setupNextScanRegion()
             .arg(m_scanRegions.size())
             .arg(totalStrips)
             .arg(stripLabel));
-    log(QString("Scan geometry: FOV %1 x %2 mm, %3 step %4 mm, scale %5 x %6 px/mm, camera rotation %7 deg.")
+    log(QString("Scan geometry: FOV %1 x %2 mm, %3 step %4 mm (overlap %5%, scan F%6, return F%7), scale %8 x %9 px/mm, camera rotation %10 deg.")
             .arg(m_scanFovXMm, 0, 'f', 3)
             .arg(m_scanFovYMm, 0, 'f', 3)
             .arg(m_scanAlongX ? QStringLiteral("row") : QStringLiteral("column"))
             .arg(activeStepMm, 0, 'f', 3)
+            .arg(m_scanStripOverlapPct)
+            .arg(m_scanFeedrate)
+            .arg(m_scanReturnFeedrate)
             .arg(scanScaleXPxPerMm(), 0, 'f', 1)
             .arg(scanScaleYPxPerMm(), 0, 'f', 1)
             .arg(m_scanCameraRotationDeg));
@@ -6585,9 +6633,11 @@ void MainWindow::writeScanMetadataFile(int imageWidth, int imageHeight, bool com
     root["scan_axis"] = m_scanAlongX ? QStringLiteral("x_rows") : QStringLiteral("y_columns");
     root["step_x_mm"] = m_scanStepX;
     root["step_y_mm"] = m_scanStepY;
+    root["strip_overlap_percent"] = m_scanStripOverlapPct;
     root["planned_rows"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
     root["planned_strips"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
     root["feedrate"] = m_scanFeedrate;
+    root["return_feedrate"] = m_scanReturnFeedrate;
     root["serpentine"] = m_scanSerpentine;
     root["home_x"] = m_scanHomeX;
     root["home_y"] = m_scanHomeY;
@@ -6830,6 +6880,10 @@ void MainWindow::resetScanCompositeBuffer()
     m_scanCompositeLastSegment = -1;
     m_scanCompositeLastPoseXMm = 0.0;
     m_scanCompositeLastPoseYMm = 0.0;
+    m_scanMosaicLastSegment = -1;
+    m_scanMosaicLastPoseXMm = 0.0;
+    m_scanMosaicLastPoseYMm = 0.0;
+    m_scanMosaicLastStampSec = 0.0;
 }
 
 void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm, double stageYmm)
@@ -6963,9 +7017,11 @@ void MainWindow::finalizeScanRegionAsync(bool completed, bool saveComposite)
         metaRoot["scan_axis"] = m_scanAlongX ? QStringLiteral("x_rows") : QStringLiteral("y_columns");
         metaRoot["step_x_mm"] = m_scanStepX;
         metaRoot["step_y_mm"] = m_scanStepY;
+        metaRoot["strip_overlap_percent"] = m_scanStripOverlapPct;
         metaRoot["planned_rows"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
         metaRoot["planned_strips"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
         metaRoot["feedrate"] = m_scanFeedrate;
+        metaRoot["return_feedrate"] = m_scanReturnFeedrate;
         metaRoot["serpentine"] = m_scanSerpentine;
         metaRoot["home_x"] = m_scanHomeX;
         metaRoot["home_y"] = m_scanHomeY;

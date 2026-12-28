@@ -92,7 +92,7 @@ def _select_strip_keyframes(
     target_step_px: float,
     min_stride: int = 1,
 ) -> list[int]:
-    """Select well-spaced keyframes along a strip so overlap is ~70% instead of 99.6%."""
+    """Select well-spaced keyframes along a strip so overlap stays ~65-75%."""
     if len(idxs) <= 2:
         return list(idxs)
 
@@ -105,6 +105,21 @@ def _select_strip_keyframes(
         cur_i = idxs[k]
         dist = float(np.hypot(init_x[cur_i] - init_x[last_i], init_y[cur_i] - init_y[last_i]))
         if dist >= target_step_px:
+            # Avoid large step overshoots (e.g. high-speed 3000 mm/min scans) by picking
+            # the preceding frame when it already achieves >= 45% of target_step_px.
+            if k - 1 > last_k and (k - 1 - last_k) >= min_stride and dist > target_step_px * 1.25:
+                prev_i = idxs[k - 1]
+                pdist = float(np.hypot(init_x[prev_i] - init_x[last_i], init_y[prev_i] - init_y[last_i]))
+                if pdist >= target_step_px * 0.45:
+                    picked.append(prev_i)
+                    last_i = prev_i
+                    last_k = k - 1
+                    dist2 = float(np.hypot(init_x[cur_i] - init_x[last_i], init_y[cur_i] - init_y[last_i]))
+                    if dist2 >= target_step_px and (k - last_k) >= min_stride:
+                        picked.append(cur_i)
+                        last_i = cur_i
+                        last_k = k
+                    continue
             picked.append(cur_i)
             last_i = cur_i
             last_k = k
@@ -127,6 +142,7 @@ def _match_pair_subpixel(
     search_rx: int = 28,
     search_ry: int = 52,
     ds: int = 2,
+    suppress_zero_shift: bool = False,
 ) -> tuple[float, float, float, float, float] | None:
     """Measure feature shift (fdx, fdy) where feature at (u, v) in A moves to (u+fdx, v+fdy) in B.
 
@@ -160,14 +176,31 @@ def _match_pair_subpixel(
         if s_s.shape[0] <= p_s.shape[0] + 2 or s_s.shape[1] <= p_s.shape[1] + 2:
             return None
         res_c = cv2.matchTemplate(s_s, p_s, cv2.TM_CCOEFF_NORMED)
+        if suppress_zero_shift:
+            # Mask out static sensor dust / illumination residual near (fdx=0, fdy=0)
+            zx = int(round((px0 - sx0) / ds))
+            zy = int(round((py0 - sy0) / ds))
+            zr = max(4, 14 // ds)
+            zy0, zy1 = max(0, zy - zr), min(res_c.shape[0], zy + zr + 1)
+            zx0, zx1 = max(0, zx - zr), min(res_c.shape[1], zx + zr + 1)
+            if zy1 > zy0 and zx1 > zx0:
+                res_c[zy0:zy1, zx0:zx1] = -2.0
         _, _, _, ml_c = cv2.minMaxLoc(res_c)
-        margin = _peak_margin(res_c, ml_c[0], ml_c[1], suppress_rad=max(4, 12 // ds))
+        margin = _peak_margin(res_c, ml_c[0], ml_c[1], suppress_rad=max(4, 14 // ds))
         cdx = (sx0 + ml_c[0] * ds) - px0
         cdy = (sy0 + ml_c[1] * ds) - py0
     else:
         res_c = cv2.matchTemplate(search_full, patch_full, cv2.TM_CCOEFF_NORMED)
+        if suppress_zero_shift:
+            zx = px0 - sx0
+            zy = py0 - sy0
+            zr = 14
+            zy0, zy1 = max(0, zy - zr), min(res_c.shape[0], zy + zr + 1)
+            zx0, zx1 = max(0, zx - zr), min(res_c.shape[1], zx + zr + 1)
+            if zy1 > zy0 and zx1 > zx0:
+                res_c[zy0:zy1, zx0:zx1] = -2.0
         _, _, _, ml_c = cv2.minMaxLoc(res_c)
-        margin = _peak_margin(res_c, ml_c[0], ml_c[1], suppress_rad=12)
+        margin = _peak_margin(res_c, ml_c[0], ml_c[1], suppress_rad=14)
         cdx = (sx0 + ml_c[0]) - px0
         cdy = (sy0 + ml_c[1]) - py0
 
@@ -187,6 +220,70 @@ def _match_pair_subpixel(
     fdx = (rx0 + sub_x) - px0
     fdy = (ry0 + sub_y) - py0
     return fdx, fdy, float(max_val), patch_std, float(margin)
+
+
+def _solve_global_pose_graph_cg(
+    x0: np.ndarray,
+    y0: np.ndarray,
+    edges: list[tuple[int, int, float, float, float]],
+    anchor_weight: float = 0.01,
+    max_iter: int = 600,
+    tol: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve sparse 2D pose graph (x_j - x_i = dx_ij, y_j - y_i = dy_ij) via matrix-free CG.
+
+    Uses O(N + E) memory so it scales cleanly from 50 to 10,000+ keyframes without scipy.
+    """
+    n = len(x0)
+    if n <= 1 or not edges:
+        return x0.copy(), y0.copy()
+
+    ii = np.array([e[0] for e in edges], dtype=np.int32)
+    jj = np.array([e[1] for e in edges], dtype=np.int32)
+    dxs = np.array([e[2] for e in edges], dtype=np.float64)
+    dys = np.array([e[3] for e in edges], dtype=np.float64)
+    ws = np.array([e[4] for e in edges], dtype=np.float64)
+
+    diag = np.full(n, anchor_weight, dtype=np.float64)
+    np.add.at(diag, ii, ws)
+    np.add.at(diag, jj, ws)
+    inv_diag = 1.0 / np.maximum(diag, 1e-12)
+
+    def _solve_1d(p0: np.ndarray, dps: np.ndarray) -> np.ndarray:
+        b = anchor_weight * p0
+        np.add.at(b, ii, -ws * dps)
+        np.add.at(b, jj, ws * dps)
+
+        def _matvec(v: np.ndarray) -> np.ndarray:
+            out = anchor_weight * v
+            diff = ws * (v[ii] - v[jj])
+            np.add.at(out, ii, diff)
+            np.add.at(out, jj, -diff)
+            return out
+
+        x = p0.copy()
+        r = b - _matvec(x)
+        z = inv_diag * r
+        p = z.copy()
+        rz = float(np.dot(r, z))
+        b_norm = max(1.0, float(np.linalg.norm(b)))
+        for _ in range(max_iter):
+            if float(np.linalg.norm(r)) <= tol * b_norm:
+                break
+            Ap = _matvec(p)
+            pAp = float(np.dot(p, Ap))
+            if pAp <= 1e-18:
+                break
+            alpha = rz / pAp
+            x += alpha * p
+            r -= alpha * Ap
+            z = inv_diag * r
+            rz_new = float(np.dot(r, z))
+            p = z + (rz_new / max(rz, 1e-30)) * p
+            rz = rz_new
+        return x
+
+    return _solve_1d(x0, dxs), _solve_1d(y0, dys)
 
 
 def _solve_strip_positions(
@@ -412,13 +509,15 @@ def stitch_scan(
         nom_ov_w = int(round(W - nom_step_px))
     else:
         nom_ov_w = W // 4
-    r_px0 = max(0, min(W - 64, max(W - max(80, nom_ov_w) + 24, W - 260)))
-    r_px1 = W - 20
+    r_margin_r = 4 if nom_ov_w < 120 else 20
+    r_pw_est = min(40, max(24, nom_ov_w - 24)) if nom_ov_w < 120 else min(220, max(60, nom_ov_w - 44))
+    r_px0 = max(0, min(W - 32, W - r_pw_est - r_margin_r))
+    r_px1 = W - r_margin_r
 
     # --- Step 1: Intra-strip optical registration from cached keyframes ---
     print("\n--- Step 1: Keyframe intra-strip optical registration ---", flush=True)
     right_band_stds = np.zeros(n_kf, dtype=np.float32)
-    raw_edges_by_seg: dict[int, list[tuple[int, int, float, float, float, float, float]]] = {sid: [] for sid in seg_ids}
+    raw_edges_by_seg: dict[int, list[tuple[int, int, float, float, float, float, float, int]]] = {sid: [] for sid in seg_ids}
     local_k_by_fidx: dict[int, int] = {}
     for sid, kfs in kf_segs.items():
         for k, f_idx in enumerate(kfs):
@@ -440,32 +539,51 @@ def stitch_scan(
         bgr = _get_kf_bgr(f_idx)
         cur_hp = _highpass_channel(bgr, bg_median, best_chan)
         del bgr
-        right_band_stds[kf_to_pos[f_idx]] = float(cur_hp[180:H - 180, r_px0:r_px1].std())
+        right_band_stds[kf_to_pos[f_idx]] = float(cur_hp[80:H - 80, r_px0:r_px1].std())
 
         cur_seg = int(seg_arr[f_idx])
         if prev_hp is not None and cur_seg == prev_seg:
             pred_dx = float(init_x_all[f_idx] - init_x_all[prev_fidx])
             pred_dy = float(init_y_all[f_idx] - init_y_all[prev_fidx])
-            m = _match_pair_subpixel(prev_hp, cur_hp, -pred_dx, -pred_dy, search_rx=28, search_ry=52, ds=2)
+            k_prev = local_k_by_fidx[prev_fidx]
+            k_cur = local_k_by_fidx[f_idx]
+            n_strip_kfs = len(kf_segs[cur_seg])
+            # Allow wide Y search at strip acceleration/deceleration endpoints where
+            # CNC poll lag transitions from stationary (0 lag) to full cruise speed.
+            is_endpoint = (k_prev == 0) or (k_cur >= n_strip_kfs - 1)
+            base_ry = 210 if is_endpoint else 96
+            avail_ry = max(56, min(base_ry, (H - 80 - 220 - int(abs(pred_dy))) // 2 - 8))
+            suppress_zero = float(np.hypot(pred_dx, pred_dy)) > 35.0
+            m = _match_pair_subpixel(
+                prev_hp, cur_hp, -pred_dx, -pred_dy,
+                search_rx=48, search_ry=avail_ry, ds=2,
+                suppress_zero_shift=suppress_zero,
+            )
             if m is not None:
                 fdx, fdy, corr, pstd, margin = m
                 meas_dx = -fdx
                 meas_dy = -fdy
-                if corr >= min_corr and pstd >= 2.8:
-                    if margin < min_peak_margin:
-                        rejected_ambig += 1
-                    elif np.hypot(pred_dx, pred_dy) > 35.0 and np.hypot(meas_dx, meas_dy) < 12.0:
+                # Accept strong correlation OR unambiguous high-margin low-texture match
+                corr_ok = (
+                    (corr >= min_corr and margin >= min_peak_margin)
+                    or (corr >= max(0.60, min_corr - 0.14) and margin >= max(0.05, min_peak_margin))
+                    or (corr >= 0.42 and margin >= max(0.09, min_peak_margin * 1.6))
+                )
+                if pstd >= 2.5 and corr_ok:
+                    if suppress_zero and np.hypot(meas_dx, meas_dy) < 12.0:
                         rejected_static += 1
-                    elif abs(meas_dx - pred_dx) < 22.0 and abs(meas_dy - pred_dy) < 42.0:
-                        k_prev = local_k_by_fidx[prev_fidx]
-                        k_cur = local_k_by_fidx[f_idx]
-                        raw_edges_by_seg[cur_seg].append((k_prev, k_cur, meas_dx, meas_dy, corr, margin, float(stage_y_mm[f_idx] - stage_y_mm[prev_fidx])))
+                    elif abs(meas_dx - pred_dx) < 44.0 and abs(meas_dy - pred_dy) < (avail_ry - 5.0):
                         dy_mm = float(stage_y_mm[f_idx] - stage_y_mm[prev_fidx])
-                        if abs(dy_mm) > 0.12 and abs(meas_dy) > 80.0 and margin >= max(0.06, min_peak_margin):
+                        raw_edges_by_seg[cur_seg].append(
+                            (k_prev, k_cur, meas_dx, meas_dy, corr, margin, dy_mm, avail_ry)
+                        )
+                        if (not is_endpoint) and abs(dy_mm) > 0.12 and abs(meas_dy) > 80.0 and corr >= min_corr and margin >= max(0.06, min_peak_margin):
                             obs_scales_y.append(meas_dy / dy_mm)
                             obs_tilts_x.append(meas_dx / meas_dy)
                     else:
                         rejected_outlier += 1
+                elif pstd >= 2.5 and corr >= max(0.60, min_corr - 0.14) and margin < min_peak_margin:
+                    rejected_ambig += 1
 
         prev_hp = cur_hp
         prev_fidx = f_idx
@@ -481,7 +599,7 @@ def stitch_scan(
     if not seg_ids:
         raise RuntimeError("No keyframes decoded from MKV in Pass 1.")
 
-    # Pre-fit global camera tilt (dx/dy) and effective optical scale_y from unambiguous matches
+    # Pre-fit global camera tilt (dx/dy) and effective optical scale_y from unambiguous steady-state matches
     eff_scale_y = scale_y
     tilt_dx_per_dy = 0.0
     if len(obs_scales_y) >= 15:
@@ -491,7 +609,7 @@ def stitch_scan(
             eff_scale_y = med_sy
         if abs(med_tilt) < 0.05:
             tilt_dx_per_dy = med_tilt
-        print(f"  Global optical pre-fit ({len(obs_scales_y)} clean edges): "
+        print(f"  Global optical pre-fit ({len(obs_scales_y)} clean steady-state edges): "
               f"scale_y={eff_scale_y:.2f} px/mm (meta {scale_y:.2f}), "
               f"tilt={np.degrees(np.arctan(tilt_dx_per_dy)):+.3f} deg")
 
@@ -500,43 +618,50 @@ def stitch_scan(
     pos_y = init_y_all.copy()
     strip_textured_counts: dict[int, int] = {}
     intra_residuals_y: list[float] = []
+    # Keep accepted global intra-strip edges for Step 2b joint refinement
+    global_intra_edges: list[tuple[int, int, float, float, float]] = []
 
     y_mid_mm = 0.5 * (y_min + y_max)
     for sid in seg_ids:
         kfs = kf_segs[sid]
-        idx_map = {f_idx: k for k, f_idx in enumerate(kfs)}
-        # Stage prior incorporating global tilt & scale_y centered on y_mid_mm
         dy_from_mid_px = (stage_y_mm[kfs] - y_mid_mm) * eff_scale_y
         y0 = (y_mid_mm - fov_y_mm / 2.0 - y_min) * scale_y + dy_from_mid_px
         x0 = init_x_all[kfs] + tilt_dx_per_dy * dy_from_mid_px
 
         opt_edges: list[tuple[int, int, float, float, float]] = []
-        for k_prev, k_cur, meas_dx, meas_dy, corr, margin, _ in raw_edges_by_seg[sid]:
+        for k_prev, k_cur, meas_dx, meas_dy, corr, margin, _, avail_ry in raw_edges_by_seg[sid]:
             if k_prev < len(kfs) and k_cur < len(kfs):
-                # Re-verify against refined stage prior
                 pred_dx = float(x0[k_cur] - x0[k_prev])
                 pred_dy = float(y0[k_cur] - y0[k_prev])
-                if abs(meas_dx - pred_dx) < 16.0 and abs(meas_dy - pred_dy) < 28.0:
-                    w = 45.0 * (corr ** 2) * min(1.5, margin / max(0.05, min_peak_margin))
+                max_dy_dev = max(90.0, float(avail_ry) - 5.0)
+                if abs(meas_dx - pred_dx) < 42.0 and abs(meas_dy - pred_dy) < max_dy_dev:
+                    w = 60.0 * (corr ** 2) * min(1.5, margin / max(0.05, min_peak_margin))
                     opt_edges.append((k_prev, k_cur, meas_dx, meas_dy, w))
-                    intra_residuals_y.append(meas_dy - pred_dy)
+                    global_intra_edges.append((kfs[k_prev], kfs[k_cur], meas_dx, meas_dy, w))
+                    if k_prev > 0 and k_cur < len(kfs) - 1:
+                        intra_residuals_y.append(meas_dy - pred_dy)
 
-        xs, ys = _solve_strip_positions(x0, y0, opt_edges, pose_edge_weight=4.0, node_anchor_weight=0.08)
+        xs, ys = _solve_strip_positions(x0, y0, opt_edges, pose_edge_weight=0.06, node_anchor_weight=0.004)
         pos_x[kfs] = xs
         pos_y[kfs] = ys
         strip_textured_counts[sid] = len(opt_edges)
-        print(f"  Strip {sid:2d}: {len(kfs):3d} keyframes, {len(opt_edges):3d} clean optical edges, "
+        max_opt_res = max(
+            (max(abs((xs[j] - xs[i]) - dx), abs((ys[j] - ys[i]) - dy)) for i, j, dx, dy, _ in opt_edges),
+            default=0.0,
+        )
+        print(f"  Strip {sid:2d}: {len(kfs):3d} keyframes, {len(opt_edges):3d}/{max(1, len(kfs)-1):3d} optical edges "
+              f"(max residual={max_opt_res:.2f} px), "
               f"max adj vs calibrated pose: dX={float(np.max(np.abs(xs - x0))):.1f} px, "
               f"dY={float(np.max(np.abs(ys - y0))):.1f} px")
 
     if intra_residuals_y:
         arr = np.array(intra_residuals_y)
-        print(f"  Keyframe optical vs calibrated stage Y diff: rms={np.sqrt(np.mean(arr**2)):.2f} px, p95={np.percentile(np.abs(arr), 95):.2f} px")
+        print(f"  Steady-state optical vs calibrated stage Y diff: rms={np.sqrt(np.mean(arr**2)):.2f} px, p95={np.percentile(np.abs(arr), 95):.2f} px")
 
     # --- Pass 2: Inter-strip seam alignment on selected keyframes (ambiguity-guarded) ---
     print("\n--- Step 2: Inter-strip overlap alignment ---")
     n_strips = len(seg_ids)
-    seam_plans: list[tuple[int, int, int, int, int, list[tuple[int, list[int]]]]] = []
+    seam_plans: list[tuple[int, int, int, int, int, int, list[tuple[int, list[int]]]]] = []
     needed_right: set[int] = set()
     needed_left: set[int] = set()
     left_crop_w = min(W, max(760, nom_ov_w + 460))
@@ -546,19 +671,28 @@ def stitch_scan(
         id1, id2 = kf_segs[s1], kf_segs[s2]
         nom_dx = float(np.median(pos_x[id2]) - np.median(pos_x[id1]))
         ov_w = int(round(W - nom_dx))
-        if ov_w < 80 or ov_w >= W - 64:
+        if ov_w < 20 or ov_w >= W - 64:
             print(f"  Strip {s1}->{s2}: unexpected overlap {ov_w} px, skipping")
             continue
 
-        px0 = max(W - ov_w + 24, W - 260)
-        px1 = W - 20
+        if ov_w < 120:
+            margin_r = 4
+            pw = min(38, max(28, ov_w - 26))
+            px0 = W - pw - margin_r
+            px1 = W - margin_r
+        else:
+            margin_r = 20
+            pw = min(220, max(60, ov_w - 44))
+            px0 = max(W - ov_w + 24, W - 260)
+            px1 = W - margin_r
+
         r_stds = np.array([right_band_stds[kf_to_pos[f]] for f in id1])
-        cands = np.where(r_stds > 4.0)[0]
+        cands = np.where(r_stds > 3.5)[0]
         if len(cands) == 0:
             print(f"  Strip {s1}->{s2}: blank overlap (max std={r_stds.max():.1f}), keeping stage pose")
             continue
 
-        picks = cands[np.linspace(0, len(cands) - 1, min(24, len(cands))).astype(int)]
+        picks = cands[np.linspace(0, len(cands) - 1, min(28, len(cands))).astype(int)]
         y2_arr = pos_y[id2]
         pair_list: list[tuple[int, list[int]]] = []
         for k1 in picks:
@@ -568,10 +702,10 @@ def stitch_scan(
             pair_list.append((f1, f2s))
             needed_right.add(f1)
             needed_left.update(f2s)
-        seam_plans.append((i, s1, s2, px0, px1, pair_list))
+        seam_plans.append((i, s1, s2, ov_w, px0, px1, pair_list))
 
     needed_all = needed_right | needed_left
-    cache_r_px0 = min([r_px0] + [p[3] for p in seam_plans]) if seam_plans else r_px0
+    cache_r_px0 = min([r_px0] + [p[4] for p in seam_plans]) if seam_plans else r_px0
     right_cache: dict[int, np.ndarray] = {}
     left_cache: dict[int, np.ndarray] = {}
     if needed_all:
@@ -588,15 +722,30 @@ def stitch_scan(
             del hp, bgr
 
     seam_edges: list[tuple[int, int, float, float, float]] = []
+    # Verified keyframe-to-keyframe seam constraints for Step 2b global refinement:
+    # (f1, f2, meas_dx_f2_minus_f1, meas_dy_f2_minus_f1, weight)
+    global_seam_kf_edges: list[tuple[int, int, float, float, float]] = []
 
-    def _match_seam(px0: int, px1: int, pair_list: list[tuple[int, list[int]]],
-                    rx: int, ry: int, max_dx: float, max_dy: float,
-                    corr_thr: float, margin_thr: float) -> tuple[int, int, float, float, float, float, float]:
+    def _match_seam(
+        px0: int,
+        px1: int,
+        pair_list: list[tuple[int, list[int]]],
+        rx_left: int,
+        rx_right: int,
+        ry: int,
+        max_dx_neg: float,
+        max_dx_pos: float,
+        max_dy: float,
+        corr_thr: float,
+        margin_thr: float,
+        y_margin: int = 80,
+    ) -> tuple[int, int, float, float, float, float, float, list[tuple[int, int, float, float, float]]]:
         obs_dx_list: list[float] = []
         obs_dy_list: list[float] = []
         obs_corr_list: list[float] = []
+        obs_pairs: list[tuple[int, int, float, float]] = []
         pw = px1 - px0
-        ph = (H - 180) - 180
+        ph = (H - y_margin) - y_margin
 
         for f1, f2s in pair_list:
             hp1_r = right_cache.get(f1)
@@ -605,7 +754,9 @@ def stitch_scan(
             off1 = px0 - cache_r_px0
             if off1 < 0 or off1 + pw > hp1_r.shape[1]:
                 continue
-            patch = hp1_r[180:H - 180, off1:off1 + pw].astype(np.float32)
+            patch = hp1_r[y_margin:H - y_margin, off1:off1 + pw].astype(np.float32)
+            if float(patch.std()) < 3.5:
+                continue
             x1_cur = pos_x[f1]
             y1_cur = pos_y[f1]
             best = None
@@ -617,33 +768,37 @@ def stitch_scan(
                 pred_fdx = x1_cur - pos_x[f2]
                 pred_fdy = y1_cur - pos_y[f2]
                 ex0 = int(round(px0 + pred_fdx))
-                ey0 = int(round(180 + pred_fdy))
-                sx0 = max(0, ex0 - rx)
+                ey0 = int(round(y_margin + pred_fdy))
+                sx0 = max(0, ex0 - rx_left)
                 sy0 = max(0, ey0 - ry)
-                sx1 = min(hp2_l.shape[1], ex0 + pw + rx)
+                sx1 = min(hp2_l.shape[1], ex0 + pw + rx_right)
                 sy1 = min(H, ey0 + ph + ry)
                 if sx1 - sx0 <= pw + 4 or sy1 - sy0 <= ph + 4:
                     continue
                 res = cv2.matchTemplate(hp2_l[sy0:sy1, sx0:sx1].astype(np.float32), patch, cv2.TM_CCOEFF_NORMED)
                 _, mv, _, ml = cv2.minMaxLoc(res)
-                margin = _peak_margin(res, ml[0], ml[1], suppress_rad=12)
-                if mv >= corr_thr and margin >= margin_thr:
+                margin = _peak_margin(res, ml[0], ml[1], suppress_rad=18)
+                # Accept unambiguous peak or very high correlation with clear margin
+                ok_match = (mv >= corr_thr and margin >= margin_thr) or (mv >= max(0.84, corr_thr + 0.10) and margin >= 0.025)
+                if ok_match:
                     if best is None or mv > best[0]:
                         sub_x, sub_y = _subpixel_peak(res, ml[0], ml[1])
                         fdx = (sx0 + sub_x) - px0
-                        fdy = (sy0 + sub_y) - 180.0
+                        fdy = (sy0 + sub_y) - float(y_margin)
+                        # True relative vector (pos_f2 - pos_f1) = (-fdx, -fdy)
                         dX_req = (x1_cur - pos_x[f2]) - fdx
                         dY_req = (y1_cur - pos_y[f2]) - fdy
-                        if abs(dX_req) <= max_dx and abs(dY_req) <= max_dy:
-                            best = (float(mv), dX_req, dY_req)
+                        if -max_dx_neg <= dX_req <= max_dx_pos and abs(dY_req) <= max_dy:
+                            best = (float(mv), dX_req, dY_req, f2, -fdx, -fdy)
 
             if best is not None:
                 obs_corr_list.append(best[0])
                 obs_dx_list.append(best[1])
                 obs_dy_list.append(best[2])
+                obs_pairs.append((f1, best[3], best[4], best[5]))
 
         if len(obs_dx_list) < 2:
-            return 0, len(obs_dx_list), 0.0, 0.0, 0.0, 0.0, 0.0
+            return 0, len(obs_dx_list), 0.0, 0.0, 0.0, 0.0, 0.0, []
 
         dxs = np.array(obs_dx_list)
         dys = np.array(obs_dy_list)
@@ -651,7 +806,7 @@ def stitch_scan(
         best_inliers = None
         best_score = (-1, -1.0)
         for k in range(len(dxs)):
-            mask = (np.abs(dxs - dxs[k]) < 5.0) & (np.abs(dys - dys[k]) < 6.0)
+            mask = (np.abs(dxs - dxs[k]) < 5.0) & (np.abs(dys - dys[k]) < 6.5)
             cnt = int(np.sum(mask))
             csum = float(np.sum(corrs[mask]))
             if (cnt, csum) > best_score:
@@ -663,33 +818,63 @@ def stitch_scan(
         m_dy = float(np.median(dys[best_inliers])) if inlier_cnt > 0 else 0.0
         std_dx = float(np.std(dxs[best_inliers])) if inlier_cnt > 0 else 0.0
         std_dy = float(np.std(dys[best_inliers])) if inlier_cnt > 0 else 0.0
-        return inlier_cnt, len(dxs), inlier_med_corr, m_dx, m_dy, std_dx, std_dy
+        inlier_edges = [
+            (obs_pairs[k][0], obs_pairs[k][1], obs_pairs[k][2], obs_pairs[k][3], float(corrs[k]))
+            for k in range(len(obs_pairs)) if best_inliers[k]
+        ]
+        return inlier_cnt, len(dxs), inlier_med_corr, m_dx, m_dy, std_dx, std_dy, inlier_edges
 
-    for i, s1, s2, px0, px1, pair_list in seam_plans:
-        inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy = _match_seam(
+    for i, s1, s2, ov_w, px0, px1, pair_list in seam_plans:
+        is_narrow = ov_w < 120
+        inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy, inlier_edges = _match_seam(
             px0, px1, pair_list,
-            rx=160, ry=140, max_dx=155.0, max_dy=135.0,
-            corr_thr=min_corr, margin_thr=min_peak_margin,
+            rx_left=70 if is_narrow else 160,
+            rx_right=260 if is_narrow else 160,
+            ry=140,
+            max_dx_neg=255.0 if is_narrow else 155.0,
+            max_dx_pos=65.0 if is_narrow else 155.0,
+            max_dy=135.0,
+            corr_thr=min_corr,
+            margin_thr=min_peak_margin,
         )
-        used_wide = False
+        tag = ""
         accepted = (inlier_cnt >= 3) or (inlier_cnt == 2 and med_c >= 0.78)
-        if not accepted:
-            # Automatic wide-search fallback for large backlash/homing jumps (e.g. Strip 1->2)
-            w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy = _match_seam(
+        if not accepted and is_narrow:
+            # Ultra-narrow overlap fallback (down to ~26 px real overlap when nominal ~5% shrinks)
+            u_px0 = W - 24 - 2
+            u_px1 = W - 2
+            u_cnt, u_obs, u_c, u_dx, u_dy, u_sdx, u_sdy, u_edges = _match_seam(
+                u_px0, u_px1, pair_list,
+                rx_left=65, rx_right=110, ry=140,
+                max_dx_neg=105.0, max_dx_pos=60.0, max_dy=135.0,
+                corr_thr=0.45, margin_thr=0.075,
+            )
+            max_u_corr = max((e[4] for e in u_edges), default=0.0)
+            if u_cnt >= 3 and max_u_corr >= 0.68 and u_sdx < 3.0 and u_sdy < 3.5:
+                inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy, inlier_edges = (
+                    u_cnt, u_obs, u_c, u_dx, u_dy, u_sdx, u_sdy, u_edges
+                )
+                accepted = True
+                tag = " [ultra-narrow]"
+        if not accepted and not is_narrow:
+            # Wide-search fallback for large backlash/homing jumps on generous overlaps
+            w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy, w_edges = _match_seam(
                 px0, px1, pair_list,
-                rx=440, ry=240, max_dx=430.0, max_dy=230.0,
+                rx_left=440, rx_right=440, ry=240,
+                max_dx_neg=430.0, max_dx_pos=430.0, max_dy=230.0,
                 corr_thr=max(min_corr, 0.78), margin_thr=max(min_peak_margin, 0.06),
             )
             if w_cnt >= 3 or (w_cnt == 2 and w_c >= 0.85):
-                inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy = (
-                    w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy
+                inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy, inlier_edges = (
+                    w_cnt, w_obs, w_c, w_dx, w_dy, w_sdx, w_sdy, w_edges
                 )
                 accepted = True
-                used_wide = True
+                tag = " [wide]"
 
         if accepted:
             seam_edges.append((i, i + 1, m_dx, m_dy, 40.0 * float(inlier_cnt)))
-            tag = " [wide]" if used_wide else ""
+            for f1, f2, rel_dx, rel_dy, c_val in inlier_edges:
+                global_seam_kf_edges.append((f1, f2, rel_dx, rel_dy, 25.0 * (c_val ** 2)))
             print(f"  Strip {s1:2d}->{s2:2d}: {inlier_cnt:2d}/{n_obs:2d} inliers "
                   f"(med_corr={med_c:.4f}), "
                   f"seam shift=(dX={m_dx:+.2f}±{std_dx:.2f}, dY={m_dy:+.2f}±{std_dy:.2f}) px{tag}")
@@ -744,15 +929,60 @@ def stitch_scan(
         pos_x[kfs] += delta_sx[i]
         pos_y[kfs] += delta_sy[i]
 
+    # --- Step 2b: Global 2D joint pose-graph refinement across all strips ---
+    # Smoothly absorbs any 1-4 px cumulative intra-strip drift so every seam locks
+    # subpixel-accurately from top to bottom without introducing intra-strip distortion.
+    chosen_kfs = sorted({f_idx for sid in seg_ids for f_idx in kf_segs[sid]})
+    if global_seam_kf_edges and len(chosen_kfs) >= 2:
+        g_idx = {f_idx: idx for idx, f_idx in enumerate(chosen_kfs)}
+        gx0 = pos_x[chosen_kfs].copy()
+        gy0 = pos_y[chosen_kfs].copy()
+        g_edges: list[tuple[int, int, float, float, float]] = []
+        # Weak consecutive-strip prior edges (for any blank gaps)
+        for sid in seg_ids:
+            kfs = kf_segs[sid]
+            for k in range(len(kfs) - 1):
+                ia, ib = g_idx[kfs[k]], g_idx[kfs[k + 1]]
+                g_edges.append((ia, ib, float(gx0[ib] - gx0[ia]), float(gy0[ib] - gy0[ia]), 0.15))
+        for fa, fb, mdx, mdy, w in global_intra_edges:
+            if fa in g_idx and fb in g_idx:
+                g_edges.append((g_idx[fa], g_idx[fb], mdx, mdy, w))
+        for f1, f2, rel_dx, rel_dy, w in global_seam_kf_edges:
+            if f1 in g_idx and f2 in g_idx:
+                g_edges.append((g_idx[f1], g_idx[f2], rel_dx, rel_dy, w))
+        gxs, gys = _solve_global_pose_graph_cg(gx0, gy0, g_edges, anchor_weight=0.02)
+        seam_res_before = [
+            np.hypot((gx0[g_idx[f2]] - gx0[g_idx[f1]]) - dx, (gy0[g_idx[f2]] - gy0[g_idx[f1]]) - dy)
+            for f1, f2, dx, dy, _ in global_seam_kf_edges if f1 in g_idx and f2 in g_idx
+        ]
+        seam_res_after = [
+            np.hypot((gxs[g_idx[f2]] - gxs[g_idx[f1]]) - dx, (gys[g_idx[f2]] - gys[g_idx[f1]]) - dy)
+            for f1, f2, dx, dy, _ in global_seam_kf_edges if f1 in g_idx and f2 in g_idx
+        ]
+        intra_res_after = [
+            np.hypot((gxs[g_idx[fb]] - gxs[g_idx[fa]]) - dx, (gys[g_idx[fb]] - gys[g_idx[fa]]) - dy)
+            for fa, fb, dx, dy, _ in global_intra_edges if fa in g_idx and fb in g_idx
+        ]
+        pos_x[chosen_kfs] = gxs
+        pos_y[chosen_kfs] = gys
+        print(f"  Global joint pose graph ({len(chosen_kfs)} keyframes, {len(global_intra_edges)} intra + "
+              f"{len(global_seam_kf_edges)} seam edges): "
+              f"seam rms {np.sqrt(np.mean(np.square(seam_res_before))):.2f} -> "
+              f"{np.sqrt(np.mean(np.square(seam_res_after))):.2f} px, "
+              f"intra rms={np.sqrt(np.mean(np.square(intra_res_after))):.2f} px")
+
     # --- Pass 3: Streaming subpixel center-weighted (cosine^4 + bicubic) blending of keyframes ---
     print("\n--- Step 3: Streaming subpixel keyframe blending ---")
-    out_w = max(1, int(np.ceil((x_max - x_min) * scale_x)))
-    out_h = max(1, int(np.ceil((y_max - y_min) * scale_y)))
+    chosen_set: set[int] = set(chosen_kfs)
+    min_x_px = int(np.floor(min(pos_x[f] for f in chosen_set)))
+    min_y_px = int(np.floor(min(pos_y[f] for f in chosen_set)))
+    max_x_px = int(np.ceil(max(pos_x[f] for f in chosen_set) + W))
+    max_y_px = int(np.ceil(max(pos_y[f] for f in chosen_set) + H))
+    pos_x[chosen_kfs] -= float(min_x_px)
+    pos_y[chosen_kfs] -= float(min_y_px)
+    out_w = max(1, max_x_px - min_x_px)
+    out_h = max(1, max_y_px - min_y_px)
     base_weight = _make_feather_weight(H, W, power=4.0)
-
-    chosen_set: set[int] = set()
-    for sid in seg_ids:
-        chosen_set.update(kf_segs[sid])
 
     max_band_pixels = 100_000_000
     if out_w * out_h <= max_band_pixels:

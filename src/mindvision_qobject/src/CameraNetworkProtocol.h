@@ -141,8 +141,11 @@ inline bool unpackFrameHeader(const uchar *payload, int payloadSize, FramePacket
     return true;
 }
 
-// Fast high-quality Malvar-He-Cutler 5x5 gradient-corrected Bayer8 -> RGB888 demosaicer
+// Fast, clean same-channel Bilinear 3x3 Bayer8 -> RGB888 demosaicer
 // (plus Mono8 -> RGB888 expansion). Pure C++, zero external dependencies.
+// Uses same-color neighbor interpolation only so high-gain white-balance channels
+// (e.g. 4x R gain on blue-heavy LED illumination) never suffer cross-channel noise
+// injection from high-pass sharpening taps.
 inline QImage debayer8ToRgb888(const uchar *src, int width, int height, quint8 encoding)
 {
     if (!src || width <= 0 || height <= 0) {
@@ -154,7 +157,7 @@ inline QImage debayer8ToRgb888(const uchar *src, int width, int height, quint8 e
         return QImage();
     }
 
-    if (encoding == kFrameEncodingRawMono8 || width < 4 || height < 4) {
+    if (encoding == kFrameEncodingRawMono8 || width < 3 || height < 3) {
         for (int y = 0; y < height; ++y) {
             const uchar *srow = src + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
             uchar *drow = out.scanLine(y);
@@ -178,9 +181,6 @@ inline QImage debayer8ToRgb888(const uchar *src, int width, int height, quint8 e
     default: return QImage();
     }
 
-    auto clamp8 = [](int v) -> uchar {
-        return static_cast<uchar>(v < 0 ? 0 : (v > 255 ? 255 : v));
-    };
     auto reflectIdx = [](int idx, int limit) -> int {
         if (idx < 0) return -idx;
         if (idx >= limit) return 2 * (limit - 1) - idx;
@@ -188,116 +188,93 @@ inline QImage debayer8ToRgb888(const uchar *src, int width, int height, quint8 e
     };
 
     auto demosaicBorderPixel = [&](int y, int x, uchar *dst) {
-        const int ym2 = reflectIdx(y - 2, height);
         const int ym1 = reflectIdx(y - 1, height);
         const int yp1 = reflectIdx(y + 1, height);
-        const int yp2 = reflectIdx(y + 2, height);
-        const int xm2 = reflectIdx(x - 2, width);
         const int xm1 = reflectIdx(x - 1, width);
         const int xp1 = reflectIdx(x + 1, width);
-        const int xp2 = reflectIdx(x + 2, width);
 
-        const uchar *rm2 = src + static_cast<std::size_t>(ym2) * static_cast<std::size_t>(width);
         const uchar *rm1 = src + static_cast<std::size_t>(ym1) * static_cast<std::size_t>(width);
         const uchar *r0  = src + static_cast<std::size_t>(y)   * static_cast<std::size_t>(width);
         const uchar *rp1 = src + static_cast<std::size_t>(yp1) * static_cast<std::size_t>(width);
-        const uchar *rp2 = src + static_cast<std::size_t>(yp2) * static_cast<std::size_t>(width);
 
-        const int c = r0[x];
+        const uchar c = r0[x];
         const bool isRedRow = (y & 1) == rRowParity;
         const bool isRedCol = (x & 1) == rColParity;
-        const int diag1 = rm1[xm1] + rm1[xp1] + rp1[xm1] + rp1[xp1];
         const int h1 = r0[xm1] + r0[xp1];
         const int v1 = rm1[x] + rp1[x];
-        const int h2 = r0[xm2] + r0[xp2];
-        const int v2 = rm2[x] + rp2[x];
+        const int diag = rm1[xm1] + rm1[xp1] + rp1[xm1] + rp1[xp1];
 
         if (isRedRow && isRedCol) {
-            dst[0] = static_cast<uchar>(c);
-            dst[1] = clamp8((4 * c + 2 * (h1 + v1) - (h2 + v2) + 4) >> 3);
-            dst[2] = clamp8((12 * c + 4 * diag1 - 3 * (h2 + v2) + 8) >> 4);
+            dst[0] = c;
+            dst[1] = static_cast<uchar>((h1 + v1 + 2) >> 2);
+            dst[2] = static_cast<uchar>((diag + 2) >> 2);
         } else if (!isRedRow && !isRedCol) {
-            dst[0] = clamp8((12 * c + 4 * diag1 - 3 * (h2 + v2) + 8) >> 4);
-            dst[1] = clamp8((4 * c + 2 * (h1 + v1) - (h2 + v2) + 4) >> 3);
-            dst[2] = static_cast<uchar>(c);
+            dst[0] = static_cast<uchar>((diag + 2) >> 2);
+            dst[1] = static_cast<uchar>((h1 + v1 + 2) >> 2);
+            dst[2] = c;
         } else if (isRedRow) {
-            dst[0] = clamp8((10 * c + 8 * h1 - 2 * (diag1 + h2) + v2 + 8) >> 4);
-            dst[1] = static_cast<uchar>(c);
-            dst[2] = clamp8((10 * c + 8 * v1 - 2 * (diag1 + v2) + h2 + 8) >> 4);
+            dst[0] = static_cast<uchar>((h1 + 1) >> 1);
+            dst[1] = c;
+            dst[2] = static_cast<uchar>((v1 + 1) >> 1);
         } else {
-            dst[0] = clamp8((10 * c + 8 * v1 - 2 * (diag1 + v2) + h2 + 8) >> 4);
-            dst[1] = static_cast<uchar>(c);
-            dst[2] = clamp8((10 * c + 8 * h1 - 2 * (diag1 + h2) + v2 + 8) >> 4);
+            dst[0] = static_cast<uchar>((v1 + 1) >> 1);
+            dst[1] = c;
+            dst[2] = static_cast<uchar>((h1 + 1) >> 1);
         }
     };
 
-    // Top 2 border rows
-    for (int y = 0; y < 2; ++y) {
-        uchar *drow = out.scanLine(y);
+    // Top border row
+    {
+        uchar *drow = out.scanLine(0);
         for (int x = 0; x < width; ++x) {
-            demosaicBorderPixel(y, x, drow + x * 3);
+            demosaicBorderPixel(0, x, drow + x * 3);
         }
     }
 
-    // Fast branch-minimized interior rows (2 .. height - 3)
-    for (int y = 2; y < height - 2; ++y) {
-        const uchar *rm2 = src + static_cast<std::size_t>(y - 2) * static_cast<std::size_t>(width);
+    // Fast interior rows (1 .. height - 2)
+    for (int y = 1; y < height - 1; ++y) {
         const uchar *rm1 = src + static_cast<std::size_t>(y - 1) * static_cast<std::size_t>(width);
         const uchar *r0  = src + static_cast<std::size_t>(y)     * static_cast<std::size_t>(width);
         const uchar *rp1 = src + static_cast<std::size_t>(y + 1) * static_cast<std::size_t>(width);
-        const uchar *rp2 = src + static_cast<std::size_t>(y + 2) * static_cast<std::size_t>(width);
         uchar *drow = out.scanLine(y);
 
         demosaicBorderPixel(y, 0, drow);
-        demosaicBorderPixel(y, 1, drow + 3);
 
         const bool isRedRow = (y & 1) == rRowParity;
         if (isRedRow) {
-            for (int x = 2; x < width - 2; ++x) {
+            for (int x = 1; x < width - 1; ++x) {
                 uchar *dst = drow + x * 3;
-                const int c = r0[x];
-                const int diag1 = rm1[x - 1] + rm1[x + 1] + rp1[x - 1] + rp1[x + 1];
-                const int h1 = r0[x - 1] + r0[x + 1];
-                const int v1 = rm1[x] + rp1[x];
-                const int h2 = r0[x - 2] + r0[x + 2];
-                const int v2 = rm2[x] + rp2[x];
                 if ((x & 1) == rColParity) {
-                    dst[0] = static_cast<uchar>(c);
-                    dst[1] = clamp8((4 * c + 2 * (h1 + v1) - (h2 + v2) + 4) >> 3);
-                    dst[2] = clamp8((12 * c + 4 * diag1 - 3 * (h2 + v2) + 8) >> 4);
+                    dst[0] = r0[x];
+                    dst[1] = static_cast<uchar>((r0[x - 1] + r0[x + 1] + rm1[x] + rp1[x] + 2) >> 2);
+                    dst[2] = static_cast<uchar>((rm1[x - 1] + rm1[x + 1] + rp1[x - 1] + rp1[x + 1] + 2) >> 2);
                 } else {
-                    dst[0] = clamp8((10 * c + 8 * h1 - 2 * (diag1 + h2) + v2 + 8) >> 4);
-                    dst[1] = static_cast<uchar>(c);
-                    dst[2] = clamp8((10 * c + 8 * v1 - 2 * (diag1 + v2) + h2 + 8) >> 4);
+                    dst[0] = static_cast<uchar>((r0[x - 1] + r0[x + 1] + 1) >> 1);
+                    dst[1] = r0[x];
+                    dst[2] = static_cast<uchar>((rm1[x] + rp1[x] + 1) >> 1);
                 }
             }
         } else {
-            for (int x = 2; x < width - 2; ++x) {
+            for (int x = 1; x < width - 1; ++x) {
                 uchar *dst = drow + x * 3;
-                const int c = r0[x];
-                const int diag1 = rm1[x - 1] + rm1[x + 1] + rp1[x - 1] + rp1[x + 1];
-                const int h1 = r0[x - 1] + r0[x + 1];
-                const int v1 = rm1[x] + rp1[x];
-                const int h2 = r0[x - 2] + r0[x + 2];
-                const int v2 = rm2[x] + rp2[x];
                 if ((x & 1) == rColParity) {
-                    dst[0] = clamp8((10 * c + 8 * v1 - 2 * (diag1 + v2) + h2 + 8) >> 4);
-                    dst[1] = static_cast<uchar>(c);
-                    dst[2] = clamp8((10 * c + 8 * h1 - 2 * (diag1 + h2) + v2 + 8) >> 4);
+                    dst[0] = static_cast<uchar>((rm1[x] + rp1[x] + 1) >> 1);
+                    dst[1] = r0[x];
+                    dst[2] = static_cast<uchar>((r0[x - 1] + r0[x + 1] + 1) >> 1);
                 } else {
-                    dst[0] = clamp8((12 * c + 4 * diag1 - 3 * (h2 + v2) + 8) >> 4);
-                    dst[1] = clamp8((4 * c + 2 * (h1 + v1) - (h2 + v2) + 4) >> 3);
-                    dst[2] = static_cast<uchar>(c);
+                    dst[0] = static_cast<uchar>((rm1[x - 1] + rm1[x + 1] + rp1[x - 1] + rp1[x + 1] + 2) >> 2);
+                    dst[1] = static_cast<uchar>((r0[x - 1] + r0[x + 1] + rm1[x] + rp1[x] + 2) >> 2);
+                    dst[2] = r0[x];
                 }
             }
         }
 
-        demosaicBorderPixel(y, width - 2, drow + (width - 2) * 3);
         demosaicBorderPixel(y, width - 1, drow + (width - 1) * 3);
     }
 
-    // Bottom 2 border rows
-    for (int y = height - 2; y < height; ++y) {
+    // Bottom border row
+    {
+        const int y = height - 1;
         uchar *drow = out.scanLine(y);
         for (int x = 0; x < width; ++x) {
             demosaicBorderPixel(y, x, drow + x * 3);

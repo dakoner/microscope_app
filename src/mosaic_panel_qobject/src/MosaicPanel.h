@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QPair>
 #include <QRectF>
+#include <QElapsedTimer>
 
 #include "MosaicWidget.h"
 
@@ -90,6 +91,7 @@ private:
     int m_weightLutH = 0;
     QVector<float> m_weightLutX;
     QVector<float> m_weightLutY;
+    QElapsedTimer m_posLabelTimer;
 };
 
 #endif // MOSAICPANEL_H

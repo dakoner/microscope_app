@@ -1197,7 +1197,7 @@ void CNCControlPanel::dispatchContinuousJog()
     }
 
     const double mult = computeJogSpeedMultiplier(m_jogFineModifier);
-    const int xyFeed = std::clamp(static_cast<int>(std::lround(m_xyFeedrate * mult)), 5, 1000);
+    const int xyFeed = std::clamp(static_cast<int>(std::lround(m_xyFeedrate * mult)), 5, 3000);
     // Manual continuous Z focus needs to stay slow relative to microscope depth of field
     // (~15 mm/min Normal, ~3 mm/min Fine/Shift, ~30 mm/min Fast when Z F=100).
     const int zFeed = std::clamp(static_cast<int>(std::lround(m_zFeedrate * 0.15 * mult)), 2, 60);

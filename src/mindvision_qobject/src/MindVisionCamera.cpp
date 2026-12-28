@@ -524,7 +524,7 @@ private slots:
 
 private:
     void handleJsonPayload(const QByteArray &payload);
-    void handleFramePayload(const QByteArray &payload);
+    void handleFramePayload(const uchar *payloadData, int payloadSize);
     void updateCachedStateFromJson(const QJsonObject &obj);
     void failAllPendingRpcs(const QString &reason);
 
@@ -541,6 +541,7 @@ private:
 
     QTcpSocket *m_socket = nullptr;
     QByteArray m_readBuffer;
+    qsizetype m_readOffset = 0;
     QElapsedTimer m_fpsTimer;
     QElapsedTimer m_statsTimer;
     int m_fpsFrameCount = 0;
@@ -589,6 +590,7 @@ void RemoteCameraClientWorker::shutdownSocket()
         m_socket = nullptr;
     }
     m_readBuffer.clear();
+    m_readOffset = 0;
     {
         QMutexLocker locker(&m_stateMutex);
         m_state.connected = false;
@@ -679,6 +681,7 @@ void RemoteCameraClientWorker::connectAndSendPacket(quint64 reqId, QByteArray pa
     if (m_socket->state() != QAbstractSocket::ConnectedState) {
         m_socket->abort();
         m_readBuffer.clear();
+        m_readOffset = 0;
         m_socket->connectToHost(host, port);
         if (!m_socket->waitForConnected(2000)) {
             const QString err = QString("Could not connect to remote camera server at %1:%2 (%3)")
@@ -809,10 +812,20 @@ void RemoteCameraClientWorker::onReadyRead()
     if (!m_socket) {
         return;
     }
-    m_readBuffer.append(m_socket->readAll());
+    const qint64 avail = m_socket->bytesAvailable();
+    if (avail > 0) {
+        const qsizetype oldSize = m_readBuffer.size();
+        m_readBuffer.resize(oldSize + static_cast<qsizetype>(avail));
+        const qint64 got = m_socket->read(m_readBuffer.data() + oldSize, avail);
+        if (got >= 0) {
+            m_readBuffer.resize(oldSize + static_cast<qsizetype>(got));
+        } else {
+            m_readBuffer.resize(oldSize);
+        }
+    }
 
-    while (m_readBuffer.size() >= CameraNet::kPacketHeaderSize) {
-        const uchar *hdr = reinterpret_cast<const uchar *>(m_readBuffer.constData());
+    while ((m_readBuffer.size() - m_readOffset) >= CameraNet::kPacketHeaderSize) {
+        const uchar *hdr = reinterpret_cast<const uchar *>(m_readBuffer.constData() + m_readOffset);
         const quint8 packetType = hdr[0];
         const quint32 payloadLen = qFromBigEndian<quint32>(hdr + 1);
 
@@ -820,22 +833,32 @@ void RemoteCameraClientWorker::onReadyRead()
             emit errorOccurred("Invalid packet length from remote camera server; resetting connection.");
             m_socket->abort();
             m_readBuffer.clear();
+            m_readOffset = 0;
             return;
         }
 
-        const int totalPacketSize = CameraNet::kPacketHeaderSize + static_cast<int>(payloadLen);
-        if (m_readBuffer.size() < totalPacketSize) {
+        const qsizetype totalPacketSize = CameraNet::kPacketHeaderSize + static_cast<qsizetype>(payloadLen);
+        if ((m_readBuffer.size() - m_readOffset) < totalPacketSize) {
             break;
         }
 
-        const QByteArray payload = m_readBuffer.mid(CameraNet::kPacketHeaderSize, static_cast<int>(payloadLen));
-        m_readBuffer.remove(0, totalPacketSize);
+        const uchar *payloadPtr = hdr + CameraNet::kPacketHeaderSize;
+        const int payloadSizeInt = static_cast<int>(payloadLen);
+        m_readOffset += totalPacketSize;
 
         if (packetType == CameraNet::kPacketTypeJson) {
-            handleJsonPayload(payload);
+            handleJsonPayload(QByteArray(reinterpret_cast<const char *>(payloadPtr), payloadSizeInt));
         } else if (packetType == CameraNet::kPacketTypeFrame) {
-            handleFramePayload(payload);
+            handleFramePayload(payloadPtr, payloadSizeInt);
         }
+    }
+
+    if (m_readOffset >= m_readBuffer.size()) {
+        m_readBuffer.clear();
+        m_readOffset = 0;
+    } else if (m_readOffset >= 4 * 1024 * 1024) {
+        m_readBuffer.remove(0, m_readOffset);
+        m_readOffset = 0;
     }
 }
 
@@ -905,11 +928,10 @@ void RemoteCameraClientWorker::handleJsonPayload(const QByteArray &payload)
     }
 }
 
-void RemoteCameraClientWorker::handleFramePayload(const QByteArray &payload)
+void RemoteCameraClientWorker::handleFramePayload(const uchar *payloadData, int payloadSize)
 {
     CameraNet::FramePacketHeader hdr;
-    if (!CameraNet::unpackFrameHeader(reinterpret_cast<const uchar *>(payload.constData()),
-                                      payload.size(), hdr)) {
+    if (!CameraNet::unpackFrameHeader(payloadData, payloadSize, hdr)) {
         return;
     }
 
@@ -922,8 +944,8 @@ void RemoteCameraClientWorker::handleFramePayload(const QByteArray &payload)
         m_state.remoteRecording = hdr.remoteRecording;
     }
 
-    const uchar *imgData = reinterpret_cast<const uchar *>(payload.constData()) + CameraNet::kFrameHeaderSize;
-    const int imgDataLen = payload.size() - CameraNet::kFrameHeaderSize;
+    const uchar *imgData = payloadData + CameraNet::kFrameHeaderSize;
+    const int imgDataLen = payloadSize - CameraNet::kFrameHeaderSize;
     if (imgDataLen <= 0) {
         return;
     }

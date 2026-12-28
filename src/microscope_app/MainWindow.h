@@ -201,7 +201,9 @@ private slots:
   void startScan(const QVector<QRectF> &areas, bool homeX, bool homeY,
                  bool serpentine, int feedrate,
                  bool homeXAtStart = false, bool homeYAtStart = false,
-                 bool scanAlongX = false);
+                 bool scanAlongX = false,
+                 int returnFeedrate = 1500,
+                 int stripOverlapPercent = 30);
   void scanNextRow();
   void onScanRowStartReady();
   void onRowFinished();
@@ -362,6 +364,8 @@ private:
     bool m_scanSerpentine = false;
     bool m_scanAlongX = false;
     int m_scanFeedrate = 500;
+    int m_scanReturnFeedrate = 1500;
+    int m_scanStripOverlapPct = 30;
     double m_scanStepY = 0;
     double m_scanCurrentY = 0;
     bool m_scanIsFirstStrip = true;
@@ -461,6 +465,14 @@ private:
     int m_scanCompositeLastSegment = -1;
     double m_scanCompositeLastPoseXMm = 0.0;
     double m_scanCompositeLastPoseYMm = 0.0;
+
+    // Live mosaic gating & UI throttling during high-FPS scans
+    int m_scanMosaicLastSegment = -1;
+    double m_scanMosaicLastPoseXMm = 0.0;
+    double m_scanMosaicLastPoseYMm = 0.0;
+    double m_scanMosaicLastStampSec = 0.0;
+    double m_lastFrameStatsUpdateSec = 0.0;
+    double m_lastVideoTabScanRefreshSec = 0.0;
 
     struct ScanFinalizeWorker {
         std::thread thread;
