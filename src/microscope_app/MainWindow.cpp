@@ -37,12 +37,15 @@
 #include <QDir>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QMetaObject>
+#include <QPointer>
 #include <QStandardPaths>
 #include <Qsci/qsciscintilla.h>
 #include <Qsci/qscilexerpython.h>
 #include <tiffio.h>
 
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <algorithm>
 #include <limits>
@@ -263,6 +266,80 @@ static bool saveQImageAsBigTiff(const QImage &image, const QString &outputPath, 
                                   const_cast<uchar *>(rgbImage.constScanLine(static_cast<int>(row))),
                                   row,
                                   0) != 1) {
+                ok = false;
+                failureReason = QString("failed while writing row %1").arg(row);
+                break;
+            }
+        }
+    }
+
+    if (TIFFClose(tiff), !ok && errorMessage)
+        *errorMessage = failureReason;
+
+    return ok;
+}
+
+template <typename CompositeBuffer>
+static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
+                                            const QString &outputPath,
+                                            QString *errorMessage)
+{
+    if (!buffer.isValid()) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("composite buffer is empty");
+        return false;
+    }
+
+    const QByteArray encodedPath = QFile::encodeName(outputPath);
+    TIFF *tiff = TIFFOpen(encodedPath.constData(), "w8");
+    if (!tiff) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("could not open BigTIFF for writing");
+        return false;
+    }
+
+    const uint32_t width = static_cast<uint32_t>(buffer.widthPx);
+    const uint32_t height = static_cast<uint32_t>(buffer.heightPx);
+
+    bool ok = true;
+    QString failureReason;
+
+    ok = ok && TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, width) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, height) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, 3) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 8) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_COMPRESSION, COMPRESSION_LZW) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL) == 1;
+    ok = ok && TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tiff, 0)) == 1;
+
+    if (!ok) {
+        failureReason = QStringLiteral("could not configure TIFF fields");
+    } else {
+        std::vector<std::uint8_t> scanline(static_cast<std::size_t>(width) * 3, 255);
+        constexpr int kTile = CompositeBuffer::kTileSize;
+        for (int row = 0; row < buffer.heightPx; ++row) {
+            const int ty = row / kTile;
+            const int localY = row - ty * kTile;
+            for (int tx = 0; tx < buffer.tilesX; ++tx) {
+                const int tileW = buffer.tileWidth(tx);
+                const std::size_t sliceBytes = static_cast<std::size_t>(tileW) * 3;
+                std::uint8_t *dst = scanline.data() + static_cast<std::size_t>(tx) * kTile * 3;
+                const auto &tilePtr =
+                    buffer.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buffer.tilesX) +
+                                 static_cast<std::size_t>(tx)];
+                if (tilePtr && !tilePtr->rgb.empty()) {
+                    const std::uint8_t *src =
+                        tilePtr->rgb.data() + static_cast<std::size_t>(localY) * sliceBytes;
+                    std::memcpy(dst, src, sliceBytes);
+                } else {
+                    std::memset(dst, 255, sliceBytes);
+                }
+            }
+
+            if (TIFFWriteScanline(tiff, scanline.data(), static_cast<uint32_t>(row), 0) != 1) {
                 ok = false;
                 failureReason = QString("failed while writing row %1").arg(row);
                 break;
@@ -498,7 +575,9 @@ static bool detectAutoruler(const QImage &source, AutorulerResult &result, QStri
 
 static QImage orientScanCompositeFrame(const QImage &image, int rotationDeg)
 {
-    const QImage source = image.convertToFormat(QImage::Format_RGB32);
+    const QImage source = (image.format() == QImage::Format_RGB888)
+        ? image
+        : image.convertToFormat(QImage::Format_RGB888);
     if (source.isNull())
         return {};
 
@@ -884,6 +963,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_camera = new MindVisionCamera(this);
 
     connect(m_camera, &MindVisionCamera::fpsChanged, this, &MainWindow::updateFps);
+    connect(m_camera, &MindVisionCamera::serverFpsChanged, this, &MainWindow::updateServerFps);
     connect(m_camera, &MindVisionCamera::errorOccurred, this, &MainWindow::handleError);
     // Surface actions taken on the shared hardware by an MCP client (stage actions
     // are shown in the CNC panel's own log instead).
@@ -939,9 +1019,9 @@ MainWindow::MainWindow(QWidget *parent)
         updateFrameStatsLabel();
 
         // Recording
-        if (m_videoThread->isRunning())
+        if (m_videoThread && m_videoThread->isRunning())
             m_videoThread->addFrame(image);
-        if (m_scanVideoThread->isRunning() && m_scanCaptureEnabled)
+        if (m_scanVideoThread && m_scanVideoThread->isRunning() && m_scanCaptureEnabled)
             m_scanVideoThread->addFrame(image);
 
         // Temporarily unthrottled: process every frame.
@@ -1056,6 +1136,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    waitForScanFinalizers();
     if (qApp && m_jogReleaseFilter) {
         qApp->removeEventFilter(m_jogReleaseFilter);
     }
@@ -1227,6 +1308,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (m_cncControlPanel)
         m_cncControlPanel->stop();
     m_ledController->stop();
+    waitForScanFinalizers();
 
     QMainWindow::closeEvent(event);
 }
@@ -1267,11 +1349,21 @@ void MainWindow::createCameraConnectionPanel()
     m_spinRemotePort->setValue(8766);
     form->addRow("Remote Port:", m_spinRemotePort);
 
+    m_comboRemoteStreamFormat = new QComboBox(m_cameraConnectionGroup);
+    m_comboRemoteStreamFormat->addItem("Raw Bayer8 (Lossless, Fast)", "bayer8");
+    m_comboRemoteStreamFormat->addItem("Raw RGB888 (Lossless)", "rgb888");
+    m_comboRemoteStreamFormat->addItem("JPEG (Lossy)", "jpeg");
+    m_comboRemoteStreamFormat->setToolTip(
+        "Raw Bayer8: lossless 1 byte/px from sensor, debayered on this PC (fastest & lossless; requires updated camera_server).\n"
+        "Raw RGB888: lossless 3 bytes/px (~28 FPS max on 1 Gbps LAN).\n"
+        "JPEG: lossy compressed stream using the quality setting below.");
+    form->addRow("Stream Format:", m_comboRemoteStreamFormat);
+
     m_spinRemoteJpegQuality = new QSpinBox(m_cameraConnectionGroup);
-    m_spinRemoteJpegQuality->setRange(0, 100);
+    m_spinRemoteJpegQuality->setRange(1, 100);
     m_spinRemoteJpegQuality->setValue(85);
-    m_spinRemoteJpegQuality->setToolTip("1..100 = JPEG quality, 0 = uncompressed Raw RGB888");
-    form->addRow("Stream Quality:", m_spinRemoteJpegQuality);
+    m_spinRemoteJpegQuality->setToolTip("JPEG quality (1..100), used when Stream Format is JPEG.");
+    form->addRow("JPEG Quality:", m_spinRemoteJpegQuality);
 
     m_chkRemoteRecordOnServer = new QCheckBox("Record video on remote host", m_cameraConnectionGroup);
     m_chkRemoteRecordOnServer->setChecked(false);
@@ -1294,12 +1386,23 @@ void MainWindow::createCameraConnectionPanel()
             });
     connect(m_btnConnectCamera, &QPushButton::clicked,
             this, &MainWindow::onReconnectCameraClicked);
+    auto applyRemoteStreamSetting = [this]() {
+        const bool remote = m_comboCameraMode && (m_comboCameraMode->currentIndex() == 1);
+        const bool isJpeg = m_comboRemoteStreamFormat &&
+                            (m_comboRemoteStreamFormat->currentData().toString() == QLatin1String("jpeg"));
+        if (m_spinRemoteJpegQuality) {
+            m_spinRemoteJpegQuality->setEnabled(remote && isJpeg);
+        }
+        if (m_camera && m_camera->isRemoteMode()) {
+            m_camera->setRemoteJpegQuality(effectiveRemoteStreamQuality());
+            m_usingHardwareWb = m_camera->supportsHardwareWhiteBalance();
+            updateWhiteBalanceStatusLabel();
+        }
+    };
+    connect(m_comboRemoteStreamFormat, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [applyRemoteStreamSetting](int) { applyRemoteStreamSetting(); });
     connect(m_spinRemoteJpegQuality, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, [this](int quality) {
-                if (m_camera && m_camera->isRemoteMode()) {
-                    m_camera->setRemoteJpegQuality(quality);
-                }
-            });
+            this, [applyRemoteStreamSetting](int) { applyRemoteStreamSetting(); });
 
     onCameraConnectionModeChanged(m_comboCameraMode->currentIndex());
 }
@@ -1307,11 +1410,29 @@ void MainWindow::createCameraConnectionPanel()
 void MainWindow::onCameraConnectionModeChanged(int index)
 {
     const bool remote = (index == 1);
+    const bool isJpeg = m_comboRemoteStreamFormat &&
+                        (m_comboRemoteStreamFormat->currentData().toString() == QLatin1String("jpeg"));
     if (m_editRemoteHost) m_editRemoteHost->setEnabled(remote);
     if (m_spinRemotePort) m_spinRemotePort->setEnabled(remote);
-    if (m_spinRemoteJpegQuality) m_spinRemoteJpegQuality->setEnabled(remote);
+    if (m_comboRemoteStreamFormat) m_comboRemoteStreamFormat->setEnabled(remote);
+    if (m_spinRemoteJpegQuality) m_spinRemoteJpegQuality->setEnabled(remote && isJpeg);
     if (m_chkRemoteRecordOnServer) m_chkRemoteRecordOnServer->setEnabled(remote);
     updateCameraConnectionStatusLabel();
+    refreshFpsLabel();
+}
+
+int MainWindow::effectiveRemoteStreamQuality() const
+{
+    if (m_comboRemoteStreamFormat) {
+        const QString fmt = m_comboRemoteStreamFormat->currentData().toString();
+        if (fmt == QLatin1String("bayer8")) {
+            return -1;
+        }
+        if (fmt == QLatin1String("rgb888")) {
+            return 0;
+        }
+    }
+    return m_spinRemoteJpegQuality ? std::clamp(m_spinRemoteJpegQuality->value(), 1, 100) : 85;
 }
 
 void MainWindow::syncCameraConnectionFromUi()
@@ -1323,7 +1444,7 @@ void MainWindow::syncCameraConnectionFromUi()
     const QString host = m_editRemoteHost ? m_editRemoteHost->text().trimmed() : QStringLiteral("127.0.0.1");
     const QString effectiveHost = host.isEmpty() ? QStringLiteral("127.0.0.1") : host;
     const quint16 port = static_cast<quint16>(m_spinRemotePort ? m_spinRemotePort->value() : 8766);
-    const int quality = m_spinRemoteJpegQuality ? m_spinRemoteJpegQuality->value() : 85;
+    const int quality = effectiveRemoteStreamQuality();
     m_remoteRecordingTarget = remote && m_chkRemoteRecordOnServer && m_chkRemoteRecordOnServer->isChecked();
 
     m_camera->setRemoteEndpoint(effectiveHost, port);
@@ -1348,6 +1469,7 @@ void MainWindow::syncCameraConnectionFromUi()
     }
 
     updateCameraConnectionStatusLabel();
+    refreshFpsLabel();
 }
 
 void MainWindow::updateCameraConnectionStatusLabel()
@@ -3372,7 +3494,9 @@ void MainWindow::onStopClicked()
 
     m_videoLabel->clear();
     m_videoLabel->setText("Camera Stopped");
-    m_fpsLabel->setText("FPS: 0.0");
+    m_currentFps = 0.0;
+    m_serverFps = 0.0;
+    refreshFpsLabel();
     updateFrameStatsLabel();
     updateCameraConnectionStatusLabel();
     log("Camera stopped.");
@@ -3446,6 +3570,7 @@ std::string MainWindow::mcpStatusJson() const
     result["remote_recording"] = remoteRec;
     result["recording_requested"] = m_recordingRequested;
     result["scanning"] = m_isScanning;
+    result["scan_saving"] = (m_pendingScanFinalizers.load() > 0);
 #if MICROSCOPE_ENABLE_YOLO
     result["yolo_available"] = true;
     result["yolo_inference"] = m_yoloInferenceActive;
@@ -3456,6 +3581,9 @@ std::string MainWindow::mcpStatusJson() const
     result["frames_received"] = static_cast<qint64>(m_framesReceivedCount);
     result["frames_written_to_mosaic"] = static_cast<qint64>(m_framesWrittenToMosaicCount);
     result["fps"] = m_currentFps;
+    if (m_camera && m_camera->isRemoteMode()) {
+        result["server_fps"] = m_serverFps;
+    }
     result["stage_mode"] = (m_cncControlPanel && m_cncControlPanel->isRemoteMode()) ? "remote" : "local";
     result["stage_connected"] = (m_cncControlPanel && m_cncControlPanel->isStageConnected());
     if (m_cncControlPanel) {
@@ -3990,10 +4118,30 @@ void MainWindow::updateFrameStatsLabel()
     }
 }
 
+void MainWindow::refreshFpsLabel()
+{
+    if (!m_fpsLabel)
+        return;
+    if (m_camera && m_camera->isRemoteMode()) {
+        m_fpsLabel->setText(
+            QString("FPS: %1 (Client) | %2 (Server)")
+                .arg(m_currentFps, 0, 'f', 1)
+                .arg(m_serverFps, 0, 'f', 1));
+    } else {
+        m_fpsLabel->setText(QString("FPS: %1").arg(m_currentFps, 0, 'f', 1));
+    }
+}
+
 void MainWindow::updateFps(double fps)
 {
     m_currentFps = fps;
-    m_fpsLabel->setText(QString("FPS: %1").arg(fps, 0, 'f', 1));
+    refreshFpsLabel();
+}
+
+void MainWindow::updateServerFps(double fps)
+{
+    m_serverFps = fps;
+    refreshFpsLabel();
 }
 
 void MainWindow::handleError(QString message)
@@ -6217,16 +6365,17 @@ void MainWindow::cancelScan()
     if (m_camera)
         m_camera->setPreviewQueueDepth(1);
     m_pendingScanFrames.clear();
-    stopScanRecording(false);
     m_scanRegions.clear();
     m_scanRegionIndex = 0;
-    resetScanCompositeBuffer();
     if (m_cncControlPanel) {
         m_cncControlPanel->setStatusPollIntervalMs(100);
         m_cncControlPanel->sendCommand("!");
         m_cncControlPanel->stop();
         m_cncControlPanel->setAutofocusAllowed(true);
     }
+    // Offload ffmpeg close, partial metadata write, and composite tile deallocation
+    // so cancelling a large scan never freezes the UI.
+    finalizeScanRegionAsync(/*completed=*/false, /*saveComposite=*/false);
     log("Scan cancelled by user.");
     if (m_scanPanel)
         m_scanPanel->scanFinished(false);
@@ -6236,9 +6385,10 @@ void MainWindow::onScanFinished()
 {
     if (!m_isScanning) return;
     flushPendingScanFrames(true);
-    stopScanRecording(true);
-    saveScanCompositeBuffer();
-    resetScanCompositeBuffer();
+    // Finalize video recording, scan_metadata.json, and scan_composite.tif off the GUI thread
+    // so large scans do not hang the UI on completion.
+    finalizeScanRegionAsync(/*completed=*/true, /*saveComposite=*/true);
+
     m_scanRegionIndex++;
     if (setupNextScanRegion())
         return;
@@ -6254,9 +6404,13 @@ void MainWindow::onScanFinished()
         // The stage is free again now that the last region is done.
         m_cncControlPanel->setAutofocusAllowed(true);
     }
-    log("Mosaic scan finished.");
-    if (m_scanPanel)
+    log("Mosaic scan finished (saving files in background).");
+    if (m_scanPanel) {
         m_scanPanel->scanFinished(true);
+        if (m_pendingScanFinalizers.load() > 0) {
+            m_scanPanel->updateStatus("Saving scan files in background...");
+        }
+    }
 }
 
 bool MainWindow::setupNextScanRegion()
@@ -6357,7 +6511,9 @@ void MainWindow::startScanRecording()
     if (!m_scanVideoThread || !m_isCameraRunning || m_currentImage.isNull())
         return;
 
-    stopScanRecording(false);
+    if (m_scanVideoThread->isRunning()) {
+        stopScanRecording(false);
+    }
 
     if (m_scanVideoOutputDir.isEmpty()) {
         QDir videosDir(resolveOutputBaseDir());
@@ -6546,10 +6702,17 @@ void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
     const int widthPx = std::max(1, static_cast<int>(std::ceil((m_scanXMax - m_scanXMin) * scaleX)));
     const int heightPx = std::max(1, static_cast<int>(std::ceil((m_scanYMax - m_scanYMin) * scaleY)));
 
-    m_scanCompositeImage = QImage(widthPx, heightPx, QImage::Format_RGB32);
-    m_scanCompositeImage.fill(Qt::white);
-    m_scanCompositeCoverage = QImage(widthPx, heightPx, QImage::Format_Grayscale8);
-    m_scanCompositeCoverage.fill(0);
+    // Sparse on-demand tiled buffer: allocates only a lightweight pointer grid at scan start
+    // (zero upfront pixel allocation or page-faulting) and avoids Qt's 2 GB QImage ceiling.
+    auto buffer = std::make_shared<ScanCompositeBuffer>();
+    buffer->widthPx = widthPx;
+    buffer->heightPx = heightPx;
+    buffer->tilesX = (widthPx + ScanCompositeBuffer::kTileSize - 1) / ScanCompositeBuffer::kTileSize;
+    buffer->tilesY = (heightPx + ScanCompositeBuffer::kTileSize - 1) / ScanCompositeBuffer::kTileSize;
+    buffer->tiles.resize(static_cast<std::size_t>(buffer->tilesX) *
+                         static_cast<std::size_t>(buffer->tilesY));
+
+    m_scanCompositeBuffer = std::move(buffer);
     m_scanCompositeWidthPx = widthPx;
     m_scanCompositeHeightPx = heightPx;
     m_scanCompositeSourceFrameWidthPx = imageWidth;
@@ -6558,8 +6721,7 @@ void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
 
 void MainWindow::resetScanCompositeBuffer()
 {
-    m_scanCompositeImage = QImage();
-    m_scanCompositeCoverage = QImage();
+    m_scanCompositeBuffer.reset();
     m_scanCompositeWidthPx = 0;
     m_scanCompositeHeightPx = 0;
     m_scanCompositeSourceFrameWidthPx = 0;
@@ -6576,13 +6738,13 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
     if (image.isNull() || scaleX <= 0.0 || scaleY <= 0.0)
         return;
 
-    if (m_scanCompositeImage.isNull() ||
+    if (!m_scanCompositeBuffer || !m_scanCompositeBuffer->isValid() ||
         m_scanCompositeSourceFrameWidthPx != image.width() ||
         m_scanCompositeSourceFrameHeightPx != image.height()) {
         initializeScanCompositeBuffer(image.width(), image.height());
     }
 
-    if (m_scanCompositeImage.isNull() || m_scanCompositeCoverage.isNull())
+    if (!m_scanCompositeBuffer || !m_scanCompositeBuffer->isValid())
         return;
 
     const QImage source = orientScanCompositeFrame(image, m_scanCameraRotationDeg);
@@ -6622,37 +6784,70 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
     // preserves the sharpest, least-vignetted optical-center pixels and prevents
     // trailing frame edges or jittered frames from blurring already-centered regions.
     constexpr int kBlendBand = 12;
+    constexpr int kTile = ScanCompositeBuffer::kTileSize;
+    ScanCompositeBuffer &buf = *m_scanCompositeBuffer;
 
-    for (int y = 0; y < intersection.height(); ++y) {
-        const int destY = intersection.y() + y;
-        const int srcY = intersection.y() - frameRect.y() + y;
-        const float wy = m_scanCompositeWeightLutY[srcY];
-        const QRgb *srcLine = reinterpret_cast<const QRgb *>(source.constScanLine(srcY));
-        QRgb *destLine = reinterpret_cast<QRgb *>(m_scanCompositeImage.scanLine(destY));
-        uchar *coverageLine = m_scanCompositeCoverage.scanLine(destY);
+    const int txStart = intersection.left() / kTile;
+    const int txEnd = intersection.right() / kTile;
+    const int tyStart = intersection.top() / kTile;
+    const int tyEnd = intersection.bottom() / kTile;
 
-        for (int x = 0; x < intersection.width(); ++x) {
-            const int destX = intersection.x() + x;
-            const int srcX = intersection.x() - frameRect.x() + x;
-            const int newQ = std::clamp(
-                static_cast<int>(std::lround(1.0f + 254.0f * m_scanCompositeWeightLutX[srcX] * wy)),
-                1, 255);
-            const int prevQ = coverageLine[destX];
+    for (int ty = tyStart; ty <= tyEnd; ++ty) {
+        const int tileOriginY = ty * kTile;
+        const int tileH = buf.tileHeight(ty);
+        const int y0 = std::max(intersection.top(), tileOriginY);
+        const int y1 = std::min(intersection.bottom(), tileOriginY + tileH - 1);
 
-            if (prevQ == 0 || newQ >= prevQ + kBlendBand) {
-                destLine[destX] = srcLine[srcX];
-                coverageLine[destX] = static_cast<uchar>(newQ);
-            } else if (newQ > prevQ - kBlendBand) {
-                const int alpha = ((newQ - (prevQ - kBlendBand)) * 256) / (2 * kBlendBand);
-                const int inv = 256 - alpha;
-                const QRgb dst = destLine[destX];
-                const QRgb src = srcLine[srcX];
-                const int r = (qRed(dst) * inv + qRed(src) * alpha + 128) >> 8;
-                const int g = (qGreen(dst) * inv + qGreen(src) * alpha + 128) >> 8;
-                const int b = (qBlue(dst) * inv + qBlue(src) * alpha + 128) >> 8;
-                destLine[destX] = qRgb(r, g, b);
-                if (newQ > prevQ) {
-                    coverageLine[destX] = static_cast<uchar>(newQ);
+        for (int tx = txStart; tx <= txEnd; ++tx) {
+            const int tileOriginX = tx * kTile;
+            const int tileW = buf.tileWidth(tx);
+            const int x0 = std::max(intersection.left(), tileOriginX);
+            const int x1 = std::min(intersection.right(), tileOriginX + tileW - 1);
+
+            auto &tileSlot = buf.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buf.tilesX) +
+                                       static_cast<std::size_t>(tx)];
+            if (!tileSlot) {
+                tileSlot = std::make_unique<ScanCompositeTile>();
+                tileSlot->rgb.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH) * 3, 255);
+                tileSlot->cov.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH), 0);
+            }
+            ScanCompositeTile &tile = *tileSlot;
+
+            for (int destY = y0; destY <= y1; ++destY) {
+                const int srcY = destY - frameRect.y();
+                const int localY = destY - tileOriginY;
+                const float wy = m_scanCompositeWeightLutY[srcY];
+                const uchar *srcLine = source.constScanLine(srcY);
+                std::uint8_t *destRgbLine =
+                    tile.rgb.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW) * 3;
+                std::uint8_t *covLine =
+                    tile.cov.data() + static_cast<std::size_t>(localY) * static_cast<std::size_t>(tileW);
+
+                for (int destX = x0; destX <= x1; ++destX) {
+                    const int srcX = destX - frameRect.x();
+                    const int localX = destX - tileOriginX;
+                    const int newQ = std::clamp(
+                        static_cast<int>(std::lround(1.0f + 254.0f * m_scanCompositeWeightLutX[srcX] * wy)),
+                        1, 255);
+                    const int prevQ = covLine[localX];
+
+                    const uchar *sp = srcLine + srcX * 3;
+                    std::uint8_t *dp = destRgbLine + localX * 3;
+                    if (prevQ == 0 || newQ >= prevQ + kBlendBand) {
+                        dp[0] = sp[0];
+                        dp[1] = sp[1];
+                        dp[2] = sp[2];
+                        covLine[localX] = static_cast<std::uint8_t>(newQ);
+                    } else if (newQ > prevQ - kBlendBand) {
+                        const int alpha = ((newQ - (prevQ - kBlendBand)) * 256) / (2 * kBlendBand);
+                        const int inv = 256 - alpha;
+                        dp[0] = static_cast<std::uint8_t>((dp[0] * inv + sp[0] * alpha + 128) >> 8);
+                        dp[1] = static_cast<std::uint8_t>((dp[1] * inv + sp[1] * alpha + 128) >> 8);
+                        dp[2] = static_cast<std::uint8_t>((dp[2] * inv + sp[2] * alpha + 128) >> 8);
+                        if (newQ > prevQ) {
+                            covLine[localX] = static_cast<std::uint8_t>(newQ);
+                        }
+                    }
                 }
             }
         }
@@ -6661,16 +6856,248 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
 
 void MainWindow::saveScanCompositeBuffer()
 {
-    if (m_scanVideoOutputDir.isEmpty() || m_scanCompositeImage.isNull())
+    if (m_scanVideoOutputDir.isEmpty() || !m_scanCompositeBuffer || !m_scanCompositeBuffer->isValid())
         return;
 
     const QString outputPath = QDir(m_scanVideoOutputDir).filePath("scan_composite.tif");
     QString errorMessage;
-    if (saveQImageAsBigTiff(m_scanCompositeImage, outputPath, &errorMessage)) {
+    if (saveScanCompositeTilesAsBigTiff(*m_scanCompositeBuffer, outputPath, &errorMessage)) {
         log(QString("Scan composite saved: %1").arg(QFileInfo(outputPath).fileName()));
     } else {
         log(QString("Scan composite error: could not write %1 (%2)").arg(outputPath, errorMessage));
     }
+}
+
+void MainWindow::reapFinishedScanFinalizers()
+{
+    auto it = m_scanFinalizeWorkers.begin();
+    while (it != m_scanFinalizeWorkers.end()) {
+        if (it->done && it->done->load()) {
+            if (it->thread.joinable()) {
+                it->thread.join();
+            }
+            it = m_scanFinalizeWorkers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void MainWindow::waitForScanFinalizers()
+{
+    for (auto &worker : m_scanFinalizeWorkers) {
+        if (worker.thread.joinable()) {
+            worker.thread.join();
+        }
+    }
+    m_scanFinalizeWorkers.clear();
+}
+
+void MainWindow::finalizeScanRegionAsync(bool completed, bool saveComposite)
+{
+    reapFinishedScanFinalizers();
+
+    m_scanRecordingActive = false;
+    m_scanCaptureEnabled = false;
+    m_scanCaptureSegmentNumber = 0;
+
+    // Detach the active recording thread so the GUI thread does not block waiting on ffmpeg
+    // and so any subsequent scan region immediately has a fresh VideoThread ready.
+    VideoThread *finishedVideo = nullptr;
+    if (m_scanVideoThread && m_scanVideoThread->isRunning()) {
+        finishedVideo = m_scanVideoThread;
+        finishedVideo->setParent(nullptr);
+        m_scanVideoThread = new VideoThread(this);
+    }
+
+    // Move heavy buffers & metadata ownership into the background job.
+    std::shared_ptr<ScanCompositeBuffer> compositeBuf = std::move(m_scanCompositeBuffer);
+    m_scanCompositeWidthPx = 0;
+    m_scanCompositeHeightPx = 0;
+    m_scanCompositeSourceFrameWidthPx = 0;
+    m_scanCompositeSourceFrameHeightPx = 0;
+    m_scanCompositeLastSegment = -1;
+    m_scanCompositeLastPoseXMm = 0.0;
+    m_scanCompositeLastPoseYMm = 0.0;
+
+    std::vector<ScanFrameMetadata> frames = std::move(m_scanFrameMetadata);
+    m_scanFrameMetadata.clear();
+
+    const QString outputDir = m_scanVideoOutputDir;
+    // Clear m_scanVideoOutputDir so later stop/close events cannot overwrite this finished scan's metadata.
+    m_scanVideoOutputDir.clear();
+
+    const int imageWidth = m_currentImage.width();
+    const int imageHeight = m_currentImage.height();
+    const bool shouldWriteMeta = !outputDir.isEmpty() && imageWidth > 0 && imageHeight > 0;
+
+    // Snapshot all scalar metadata fields before returning control to the GUI thread.
+    QJsonObject metaRoot;
+    if (shouldWriteMeta) {
+        metaRoot["session_timestamp"] = QString::number(m_scanSessionTimestamp);
+        metaRoot["image_size_px"] = QJsonObject{{"width", imageWidth}, {"height", imageHeight}};
+        metaRoot["pixel_scale_px_per_mm"] = m_rulerCalibration;
+        if (m_rulerCalibration > 0.0) {
+            metaRoot["pixel_scale_mm_per_px"] = 1.0 / m_rulerCalibration;
+        }
+        metaRoot["scan_scale_x_px_per_mm"] = scanScaleXPxPerMm();
+        metaRoot["scan_scale_y_px_per_mm"] = scanScaleYPxPerMm();
+        metaRoot["scan_camera_rotation_deg"] = m_scanCameraRotationDeg;
+        metaRoot["microscope_mode"] = m_microscopeInverted ? QStringLiteral("inverted")
+                                                           : QStringLiteral("upright");
+        metaRoot["scan_area_mm"] = QJsonObject{
+            {"x_min", m_scanXMin},
+            {"y_min", m_scanYMin},
+            {"x_max", m_scanXMax},
+            {"y_max", m_scanYMax},
+            {"width", m_scanXMax - m_scanXMin},
+            {"height", m_scanYMax - m_scanYMin},
+        };
+        metaRoot["stage_size_mm"] = QJsonObject{
+            {"width", m_stageSettings.value("stage_width_mm").toDouble()},
+            {"height", m_stageSettings.value("stage_height_mm").toDouble()},
+        };
+        metaRoot["fov_mm"] = QJsonObject{{"x", m_scanFovXMm}, {"y", m_scanFovYMm}};
+        metaRoot["scan_axis"] = m_scanAlongX ? QStringLiteral("x_rows") : QStringLiteral("y_columns");
+        metaRoot["step_x_mm"] = m_scanStepX;
+        metaRoot["step_y_mm"] = m_scanStepY;
+        metaRoot["planned_rows"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
+        metaRoot["planned_strips"] = m_scanAlongX ? m_scanTotalRows : m_scanTotalCols;
+        metaRoot["feedrate"] = m_scanFeedrate;
+        metaRoot["serpentine"] = m_scanSerpentine;
+        metaRoot["home_x"] = m_scanHomeX;
+        metaRoot["home_y"] = m_scanHomeY;
+        metaRoot["completed"] = completed;
+        metaRoot["region_index"] = m_scanRegionIndex + 1;
+        metaRoot["region_count"] = m_scanRegions.size();
+        metaRoot["video_directory"] = QFileInfo(outputDir).fileName();
+        metaRoot["video_directory_absolute"] = QDir(outputDir).absolutePath();
+        metaRoot["video_file"] = m_scanVideoFilename;
+        metaRoot["record_fps_requested"] = m_scanRecordFpsRequested;
+        metaRoot["record_fps"] = m_scanRecordFps;
+    }
+
+    if (!finishedVideo && !shouldWriteMeta && !compositeBuf) {
+        return;
+    }
+
+    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+    m_pendingScanFinalizers.fetch_add(1);
+    QPointer<MainWindow> self(this);
+
+    std::thread workerThread(
+        [self, finishedVideo, compositeBuf = std::move(compositeBuf), frames = std::move(frames),
+         outputDir, metaRoot, shouldWriteMeta, completed, saveComposite, doneFlag]() mutable {
+            double measuredFps = 0.0;
+            int framesWritten = 0;
+            int framesDropped = 0;
+            const bool hadVideo = (finishedVideo != nullptr);
+
+            if (finishedVideo) {
+                finishedVideo->stopRecording();
+                finishedVideo->wait();
+                measuredFps = finishedVideo->measuredFps();
+                framesWritten = finishedVideo->framesWritten();
+                framesDropped = finishedVideo->framesDropped();
+                delete finishedVideo;
+            }
+
+            QString metaError;
+            if (shouldWriteMeta) {
+                metaRoot["created_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+                metaRoot["record_fps_measured"] = measuredFps;
+                metaRoot["record_frames_written"] = framesWritten;
+                metaRoot["record_frames_dropped"] = framesDropped;
+                if (measuredFps > 0.0) {
+                    metaRoot["record_fps"] = measuredFps;
+                }
+                metaRoot["frame_count"] = static_cast<int>(frames.size());
+
+                QJsonArray framesArray;
+                for (const auto &frame : frames) {
+                    QJsonObject obj;
+                    obj["frame_index"] = frame.frameIndex;
+                    obj["segment_number"] = frame.segmentNumber;
+                    obj["timestamp_sec"] = frame.frameTimestampSec;
+                    obj["stage_x_mm"] = frame.stageXmm;
+                    obj["stage_y_mm"] = frame.stageYmm;
+                    obj["image_size_px"] = QJsonObject{
+                        {"width", frame.imageWidthPx},
+                        {"height", frame.imageHeightPx},
+                    };
+                    framesArray.append(obj);
+                }
+                metaRoot["frames"] = framesArray;
+
+                const QString metaPath = QDir(outputDir).filePath("scan_metadata.json");
+                QFile file(metaPath);
+                if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    metaError = QString("Scan metadata error: could not write %1").arg(file.fileName());
+                } else {
+                    file.write(QJsonDocument(metaRoot).toJson(QJsonDocument::Indented));
+                }
+            }
+
+            // Free frame metadata vector on background thread.
+            frames.clear();
+            frames.shrink_to_fit();
+
+            bool compositeAttempted = false;
+            bool compositeOk = false;
+            QString compositeFileName;
+            QString compositeError;
+            if (saveComposite && !outputDir.isEmpty() && compositeBuf && compositeBuf->isValid()) {
+                compositeAttempted = true;
+                const QString compositePath = QDir(outputDir).filePath("scan_composite.tif");
+                compositeFileName = QFileInfo(compositePath).fileName();
+                compositeOk = saveScanCompositeTilesAsBigTiff(*compositeBuf, compositePath, &compositeError);
+            }
+
+            // Free all composite tiles on the background thread (never stall GUI thread).
+            compositeBuf.reset();
+
+            doneFlag->store(true);
+            if (!self) {
+                return;
+            }
+
+            QMetaObject::invokeMethod(
+                self,
+                [self, hadVideo, completed, framesWritten, framesDropped, measuredFps,
+                 metaError, compositeAttempted, compositeOk, compositeFileName, compositeError]() {
+                    if (!self)
+                        return;
+                    const int remaining = std::max(0, self->m_pendingScanFinalizers.fetch_sub(1) - 1);
+                    if (hadVideo) {
+                        self->m_scanRecordFpsMeasured = measuredFps;
+                        self->m_scanRecordFramesWritten = framesWritten;
+                        self->m_scanRecordFramesDropped = framesDropped;
+                        self->log(QString("Scan recording %1. %2 frames written, %3 dropped, %4 fps.")
+                                      .arg(completed ? "saved" : "stopped")
+                                      .arg(framesWritten)
+                                      .arg(framesDropped)
+                                      .arg(measuredFps, 0, 'f', 1));
+                    }
+                    if (!metaError.isEmpty()) {
+                        self->log(metaError);
+                    }
+                    if (compositeAttempted) {
+                        if (compositeOk) {
+                            self->log(QString("Scan composite saved: %1").arg(compositeFileName));
+                        } else {
+                            self->log(QString("Scan composite error: could not write %1 (%2)")
+                                          .arg(compositeFileName, compositeError));
+                        }
+                    }
+                    self->reapFinishedScanFinalizers();
+                    if (!self->m_isScanning && remaining == 0 && self->m_scanPanel) {
+                        self->m_scanPanel->updateStatus(completed ? "Scan saved (Idle)" : "Idle");
+                    }
+                },
+                Qt::QueuedConnection);
+        });
+
+    m_scanFinalizeWorkers.push_back(ScanFinalizeWorker{std::move(workerThread), std::move(doneFlag)});
 }
 
 // ---------- Logging ----------
@@ -6720,7 +7147,16 @@ void MainWindow::loadSettings()
             m_spinRemotePort->setValue(settings.value("remote_camera_port").toInt(8766));
         }
         if (settings.contains("remote_jpeg_quality") && m_spinRemoteJpegQuality) {
-            m_spinRemoteJpegQuality->setValue(settings.value("remote_jpeg_quality").toInt(85));
+            const int savedQ = settings.value("remote_jpeg_quality").toInt(85);
+            if (savedQ >= 1) {
+                m_spinRemoteJpegQuality->setValue(std::clamp(savedQ, 1, 100));
+            }
+        }
+        if (m_comboRemoteStreamFormat) {
+            const QString savedFmt = settings.value("remote_stream_format").toString("bayer8").toLower();
+            int fmtIdx = m_comboRemoteStreamFormat->findData(savedFmt);
+            if (fmtIdx < 0) fmtIdx = 0; // Default to Raw Bayer8 (Lossless, Fast)
+            m_comboRemoteStreamFormat->setCurrentIndex(fmtIdx);
         }
         if (settings.contains("remote_record_on_server") && m_chkRemoteRecordOnServer) {
             m_chkRemoteRecordOnServer->setChecked(settings.value("remote_record_on_server").toBool(false));
@@ -6794,11 +7230,22 @@ void MainWindow::loadSettings()
             m_comboCameraMode->setCurrentIndex(0);
         }
     }
-    if (!envQuality.isEmpty() && m_spinRemoteJpegQuality) {
+    if (!envQuality.isEmpty()) {
         bool ok = false;
         const int q = envQuality.toInt(&ok);
         if (ok) {
-            m_spinRemoteJpegQuality->setValue(std::clamp(q, 0, 100));
+            if (q < 0 && m_comboRemoteStreamFormat) {
+                m_comboRemoteStreamFormat->setCurrentIndex(m_comboRemoteStreamFormat->findData("bayer8"));
+            } else if (q == 0 && m_comboRemoteStreamFormat) {
+                m_comboRemoteStreamFormat->setCurrentIndex(m_comboRemoteStreamFormat->findData("rgb888"));
+            } else {
+                if (m_comboRemoteStreamFormat) {
+                    m_comboRemoteStreamFormat->setCurrentIndex(m_comboRemoteStreamFormat->findData("jpeg"));
+                }
+                if (m_spinRemoteJpegQuality) {
+                    m_spinRemoteJpegQuality->setValue(std::clamp(q, 1, 100));
+                }
+            }
         }
     }
     if (!envRemoteRec.isEmpty() && m_chkRemoteRecordOnServer) {
@@ -6858,6 +7305,8 @@ void MainWindow::saveSettings()
         settings["remote_camera_host"] = m_editRemoteHost->text().trimmed();
     if (m_spinRemotePort)
         settings["remote_camera_port"] = m_spinRemotePort->value();
+    if (m_comboRemoteStreamFormat)
+        settings["remote_stream_format"] = m_comboRemoteStreamFormat->currentData().toString();
     if (m_spinRemoteJpegQuality)
         settings["remote_jpeg_quality"] = m_spinRemoteJpegQuality->value();
     if (m_chkRemoteRecordOnServer)

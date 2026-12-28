@@ -14,6 +14,7 @@
 #include <QTcpSocket>
 #include <QThread>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -53,6 +54,7 @@ public:
     void setSyntheticParams(double exposureMs, int gain, bool autoExp, int aeTarget, int triggerMode);
     void setSyntheticRgbGain(int r, int g, int b);
     void triggerSyntheticSoftware();
+    void setRawCaptureMode(bool enabled, bool skipRgbProcessing);
 
 public slots:
     void process();
@@ -60,6 +62,7 @@ public slots:
 
 signals:
     void frameReady(QImage image, qint64 timestampMs);
+    void rawFrameReady(QByteArray rawData, int width, int height, quint8 encoding, qint64 timestampMs);
     void previewFrameAvailable();
     void queueStatsChanged(qulonglong queueSize, qulonglong droppedFrames);
     void fpsChanged(double fps);
@@ -93,6 +96,8 @@ private:
     int m_synthWbR = 100;
     int m_synthWbG = 100;
     int m_synthWbB = 100;
+    std::atomic<bool> m_rawCaptureEnabled{false};
+    std::atomic<bool> m_skipRgbProcessing{false};
 };
 
 CameraWorker::CameraWorker(CameraHandle handle, int width, int height, bool synthetic)
@@ -149,6 +154,52 @@ void CameraWorker::triggerSyntheticSoftware()
 {
     QMutexLocker locker(&m_synthMutex);
     ++m_synthPendingTriggers;
+}
+
+void CameraWorker::setRawCaptureMode(bool enabled, bool skipRgbProcessing)
+{
+    m_rawCaptureEnabled.store(enabled, std::memory_order_relaxed);
+    m_skipRgbProcessing.store(enabled && skipRgbProcessing, std::memory_order_relaxed);
+}
+
+static quint8 mindVisionMediaTypeToRawEncoding(UINT mediaType)
+{
+    switch (mediaType) {
+    case CAMERA_MEDIA_TYPE_BAYGR8: return CameraNet::kFrameEncodingRawBayerGR;
+    case CAMERA_MEDIA_TYPE_BAYRG8: return CameraNet::kFrameEncodingRawBayerRG;
+    case CAMERA_MEDIA_TYPE_BAYGB8: return CameraNet::kFrameEncodingRawBayerGB;
+    case CAMERA_MEDIA_TYPE_BAYBG8: return CameraNet::kFrameEncodingRawBayerBG;
+    case CAMERA_MEDIA_TYPE_MONO8:  return CameraNet::kFrameEncodingRawMono8;
+    default: return 0;
+    }
+}
+
+static QByteArray rgbImageToSyntheticBayerRG8(const QImage &rgbImg)
+{
+    const QImage rgb = (rgbImg.format() == QImage::Format_RGB888)
+        ? rgbImg
+        : rgbImg.convertToFormat(QImage::Format_RGB888);
+    if (rgb.isNull()) {
+        return QByteArray();
+    }
+    const int w = rgb.width();
+    const int h = rgb.height();
+    QByteArray out(w * h, Qt::Uninitialized);
+    uchar *dst = reinterpret_cast<uchar *>(out.data());
+    for (int y = 0; y < h; ++y) {
+        const uchar *srow = rgb.constScanLine(y);
+        uchar *drow = dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        if ((y & 1) == 0) {
+            for (int x = 0; x < w; ++x) {
+                drow[x] = srow[x * 3 + ((x & 1) == 0 ? 0 : 1)]; // R, G
+            }
+        } else {
+            for (int x = 0; x < w; ++x) {
+                drow[x] = srow[x * 3 + ((x & 1) == 0 ? 1 : 2)]; // G, B
+            }
+        }
+    }
+    return out;
 }
 
 QImage CameraWorker::takeLatestPreviewFrame(qint64 &timestampMs)
@@ -268,23 +319,35 @@ void CameraWorker::process()
                 frameCount = 0;
             }
 
-            emit frameReady(frameCopy, timestampMs);
-
-            bool shouldNotifyPreview = false;
-            {
-                QMutexLocker locker(&m_previewMutex);
-                ++m_previewFramesReceived;
-                m_latestPreviewFrame = frameCopy;
-                m_latestPreviewTimestampMs = timestampMs;
-                if (!m_previewPending) {
-                    m_previewPending = true;
-                    shouldNotifyPreview = true;
-                } else {
-                    ++m_previewFramesDropped;
+            const bool rawMode = m_rawCaptureEnabled.load(std::memory_order_relaxed);
+            const bool skipRgb = m_skipRgbProcessing.load(std::memory_order_relaxed);
+            if (rawMode) {
+                QByteArray rawBayer = rgbImageToSyntheticBayerRG8(frameCopy);
+                if (!rawBayer.isEmpty()) {
+                    emit rawFrameReady(std::move(rawBayer), frameCopy.width(), frameCopy.height(),
+                                       CameraNet::kFrameEncodingRawBayerRG, timestampMs);
                 }
             }
-            if (shouldNotifyPreview) {
-                emit previewFrameAvailable();
+
+            if (!skipRgb) {
+                emit frameReady(frameCopy, timestampMs);
+
+                bool shouldNotifyPreview = false;
+                {
+                    QMutexLocker locker(&m_previewMutex);
+                    ++m_previewFramesReceived;
+                    m_latestPreviewFrame = frameCopy;
+                    m_latestPreviewTimestampMs = timestampMs;
+                    if (!m_previewPending) {
+                        m_previewPending = true;
+                        shouldNotifyPreview = true;
+                    } else {
+                        ++m_previewFramesDropped;
+                    }
+                }
+                if (shouldNotifyPreview) {
+                    emit previewFrameAvailable();
+                }
             }
 
             if (statsTimer.elapsed() >= 1000) {
@@ -316,35 +379,54 @@ void CameraWorker::process()
                 frameCount = 0;
             }
 
-            // 2. Process raw data to RGB
-            status = CameraImageProcess(m_hCamera, pRawBuffer, m_pRgbBuffer, &m_frameHead);
+            const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+            const quint8 rawEncoding = mindVisionMediaTypeToRawEncoding(m_frameHead.uiMediaType);
+            const std::size_t expectedRawBytes =
+                (m_frameHead.iWidth > 0 && m_frameHead.iHeight > 0)
+                    ? static_cast<std::size_t>(m_frameHead.iWidth) * static_cast<std::size_t>(m_frameHead.iHeight)
+                    : 0;
+            bool emittedRaw = false;
+            if (m_rawCaptureEnabled.load(std::memory_order_relaxed) &&
+                rawEncoding != 0 &&
+                pRawBuffer != nullptr &&
+                expectedRawBytes > 0 &&
+                static_cast<std::size_t>(m_frameHead.uBytes) >= expectedRawBytes) {
+                QByteArray rawCopy(reinterpret_cast<const char *>(pRawBuffer),
+                                   static_cast<qsizetype>(expectedRawBytes));
+                emit rawFrameReady(std::move(rawCopy), m_frameHead.iWidth, m_frameHead.iHeight,
+                                   rawEncoding, timestampMs);
+                emittedRaw = true;
+            }
 
-            if (status == CAMERA_STATUS_SUCCESS) {
-                qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+            // 2. Process raw data to RGB unless all consumers are using Raw Bayer8
+            if (!(emittedRaw && m_skipRgbProcessing.load(std::memory_order_relaxed))) {
+                status = CameraImageProcess(m_hCamera, pRawBuffer, m_pRgbBuffer, &m_frameHead);
 
-                // 3. Create QImage from the processed RGB buffer
-                QImage img(m_pRgbBuffer, m_frameHead.iWidth, m_frameHead.iHeight, QImage::Format_RGB888);
-                QImage frameCopy = img.copy();
+                if (status == CAMERA_STATUS_SUCCESS) {
+                    // 3. Create QImage from the processed RGB buffer
+                    QImage img(m_pRgbBuffer, m_frameHead.iWidth, m_frameHead.iHeight, QImage::Format_RGB888);
+                    QImage frameCopy = img.copy();
 
-                // Emit to direct consumers such as the recorder from the capture thread.
-                emit frameReady(frameCopy, timestampMs);
+                    // Emit to direct consumers such as the recorder from the capture thread.
+                    emit frameReady(frameCopy, timestampMs);
 
-                // Coalesce preview updates so the main-thread event queue cannot accumulate frames.
-                bool shouldNotifyPreview = false;
-                {
-                    QMutexLocker locker(&m_previewMutex);
-                    ++m_previewFramesReceived;
-                    m_latestPreviewFrame = frameCopy;
-                    m_latestPreviewTimestampMs = timestampMs;
-                    if (!m_previewPending) {
-                        m_previewPending = true;
-                        shouldNotifyPreview = true;
-                    } else {
-                        ++m_previewFramesDropped;
+                    // Coalesce preview updates so the main-thread event queue cannot accumulate frames.
+                    bool shouldNotifyPreview = false;
+                    {
+                        QMutexLocker locker(&m_previewMutex);
+                        ++m_previewFramesReceived;
+                        m_latestPreviewFrame = frameCopy;
+                        m_latestPreviewTimestampMs = timestampMs;
+                        if (!m_previewPending) {
+                            m_previewPending = true;
+                            shouldNotifyPreview = true;
+                        } else {
+                            ++m_previewFramesDropped;
+                        }
                     }
-                }
-                if (shouldNotifyPreview) {
-                    emit previewFrameAvailable();
+                    if (shouldNotifyPreview) {
+                        emit previewFrameAvailable();
+                    }
                 }
             }
 
@@ -430,6 +512,7 @@ signals:
     void previewFrameAvailable();
     void queueStatsChanged(qulonglong queueSize, qulonglong droppedFrames);
     void fpsChanged(double fps);
+    void serverFpsChanged(double fps);
     void errorOccurred(QString message);
     // An action performed on the shared hardware through the server's MCP bridge.
     void mcpAction(QString kind, QString message);
@@ -526,7 +609,7 @@ void RemoteCameraClientWorker::setEndpoint(const QString &host, quint16 port)
 void RemoteCameraClientWorker::setJpegQuality(int quality)
 {
     QMutexLocker locker(&m_stateMutex);
-    m_jpegQuality = std::clamp(quality, 0, 100);
+    m_jpegQuality = std::clamp(quality, CameraNet::kStreamQualityRawBayer8, 100);
 }
 
 RemoteCameraCachedState RemoteCameraClientWorker::cachedState() const
@@ -808,7 +891,7 @@ void RemoteCameraClientWorker::handleJsonPayload(const QByteArray &payload)
 
     const QString eventType = obj.value("event").toString();
     if (eventType == "fps") {
-        emit fpsChanged(obj.value("fps").toDouble());
+        emit serverFpsChanged(obj.value("fps").toDouble());
     } else if (eventType == "stats") {
         updateCachedStateFromJson(obj);
         const qulonglong qSize = static_cast<qulonglong>(obj.value("queue_size").toInteger());
@@ -857,6 +940,14 @@ void RemoteCameraClientWorker::handleFramePayload(const QByteArray &payload)
             QImage rawImg(imgData, static_cast<int>(hdr.width), static_cast<int>(hdr.height),
                           static_cast<int>(hdr.width) * 3, QImage::Format_RGB888);
             decoded = rawImg.copy();
+        }
+    } else if (CameraNet::isRawBayerOrMonoEncoding(hdr.encoding)) {
+        const int expectedBytes = static_cast<int>(hdr.width) * static_cast<int>(hdr.height);
+        if (imgDataLen >= expectedBytes && hdr.width > 0 && hdr.height > 0) {
+            decoded = CameraNet::debayer8ToRgb888(imgData,
+                                                  static_cast<int>(hdr.width),
+                                                  static_cast<int>(hdr.height),
+                                                  hdr.encoding);
         }
     }
 
@@ -949,6 +1040,8 @@ public:
     quint16 m_remotePort;
     int m_remoteJpegQuality;
     int m_previewQueueDepth = 1;
+    bool m_rawCaptureEnabled = false;
+    bool m_skipRgbProcessing = false;
 
     // Synthetic mode configuration
     bool m_syntheticMode;
@@ -990,6 +1083,8 @@ public:
                          owner, &MindVisionCamera::queueStatsChanged);
         QObject::connect(m_remoteWorker, &RemoteCameraClientWorker::fpsChanged,
                          owner, &MindVisionCamera::fpsChanged);
+        QObject::connect(m_remoteWorker, &RemoteCameraClientWorker::serverFpsChanged,
+                         owner, &MindVisionCamera::serverFpsChanged);
         QObject::connect(m_remoteWorker, &RemoteCameraClientWorker::errorOccurred,
                          owner, &MindVisionCamera::errorOccurred);
         QObject::connect(m_remoteWorker, &RemoteCameraClientWorker::mcpAction,
@@ -1113,7 +1208,7 @@ quint16 MindVisionCamera::remotePort() const
 
 bool MindVisionCamera::setRemoteJpegQuality(int quality)
 {
-    d->m_remoteJpegQuality = std::clamp(quality, 0, 100);
+    d->m_remoteJpegQuality = std::clamp(quality, CameraNet::kStreamQualityRawBayer8, 100);
     if (d->m_remoteWorker) {
         d->m_remoteWorker->setJpegQuality(d->m_remoteJpegQuality);
         if (d->m_remoteMode && isOpen()) {
@@ -1123,6 +1218,15 @@ bool MindVisionCamera::setRemoteJpegQuality(int quality)
         }
     }
     return true;
+}
+
+void MindVisionCamera::setRawCaptureMode(bool enabled, bool skipRgbProcessing)
+{
+    d->m_rawCaptureEnabled = enabled;
+    d->m_skipRgbProcessing = enabled && skipRgbProcessing;
+    if (d->m_worker) {
+        d->m_worker->setRawCaptureMode(d->m_rawCaptureEnabled, d->m_skipRgbProcessing);
+    }
 }
 
 int MindVisionCamera::remoteJpegQuality() const
@@ -1349,6 +1453,7 @@ bool MindVisionCamera::start()
 
     d->m_workerThread = new QThread;
     d->m_worker = new CameraWorker(d->m_hCamera, width, height, d->m_syntheticMode);
+    d->m_worker->setRawCaptureMode(d->m_rawCaptureEnabled, d->m_skipRgbProcessing);
     if (d->m_syntheticMode) {
         d->m_worker->setSyntheticParams(d->m_synthExposureTimeMs, d->m_synthAnalogGain,
                                         d->m_synthAutoExposure, d->m_synthAeTarget,
@@ -1359,6 +1464,7 @@ bool MindVisionCamera::start()
 
     connect(d->m_workerThread, &QThread::started, d->m_worker, &CameraWorker::process);
     connect(d->m_worker, &CameraWorker::previewFrameAvailable, this, &MindVisionCamera::deliverLatestFrame);
+    connect(d->m_worker, &CameraWorker::rawFrameReady, this, &MindVisionCamera::rawFrameReady, Qt::DirectConnection);
     connect(d->m_worker, &CameraWorker::queueStatsChanged, this, &MindVisionCamera::queueStatsChanged);
     connect(d->m_worker, &CameraWorker::fpsChanged, this, &MindVisionCamera::fpsChanged);
 
@@ -1645,6 +1751,11 @@ int MindVisionCamera::getAeTarget()
 bool MindVisionCamera::supportsHardwareWhiteBalance() const
 {
     if (d->m_remoteMode) {
+        // Raw Bayer8 bypasses MindVision's server-side CameraImageProcess ISP,
+        // so white balance must run in client-side Software LUT mode.
+        if (d->m_remoteJpegQuality == CameraNet::kStreamQualityRawBayer8) {
+            return false;
+        }
         return d->m_remoteWorker && d->m_remoteWorker->cachedState().wbSupported;
     }
     return d->m_isOpen && !d->m_syntheticMode;

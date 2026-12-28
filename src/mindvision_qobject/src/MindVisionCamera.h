@@ -124,14 +124,21 @@ public:
     void setRecordingTarget(VideoThread *target);
     void clearRecordingTarget();
     void setPreviewQueueDepth(int maxFrames);
+    // Server-side optimization: emit raw 8-bit Bayer/Mono sensor frames directly,
+    // optionally skipping host-side CameraImageProcess RGB debayering when no RGB consumer needs it.
+    void setRawCaptureMode(bool enabled, bool skipRgbProcessing = false);
 
 signals:
     // Signal for UI to update (connect this to your QML or Widget)
     void frameReady(QImage image, qint64 timestampMs);
+    // Emitted from the local capture thread when setRawCaptureMode(true) is enabled.
+    void rawFrameReady(QByteArray rawData, int width, int height, quint8 encoding, qint64 timestampMs);
     // Signal emitted once per second while capturing.
     void queueStatsChanged(qulonglong queueSize, qulonglong droppedFrames);
-    // Signal for current FPS
+    // Signal for current FPS (local capture FPS, or client-side decoded stream FPS in remote mode)
     void fpsChanged(double fps);
+    // Signal for remote server-side raw camera capture FPS (remote mode only)
+    void serverFpsChanged(double fps);
     // Signal for error reporting
     void errorOccurred(QString message);
     // An action performed on the shared hardware through the camera server's MCP

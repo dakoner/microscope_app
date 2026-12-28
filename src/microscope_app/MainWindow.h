@@ -26,11 +26,14 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Ui {
@@ -153,6 +156,7 @@ private slots:
   // closed-loop autofocus search.
   void updateFocusMetric(const QImage &image);
   void updateFps(double fps);
+  void updateServerFps(double fps);
   void handleError(QString message);
 
 #if MICROSCOPE_ENABLE_YOLO
@@ -232,6 +236,7 @@ private:
   void setTrackingPausedForJog(bool paused);
   void updateStageFollowForTracks(const QImage &image);
   void syncCameraConnectionFromUi();
+  int effectiveRemoteStreamQuality() const;
   void updateCameraConnectionStatusLabel();
   void createPythonConsole();
   bool
@@ -260,6 +265,7 @@ private:
   void updateSliderFromTime(double current, double minVal, double maxVal);
   void refreshVideoLabel();
   void updateFrameStatsLabel();
+  void refreshFpsLabel();
   void updateCameraCursorStatus(const QPointF &imagePos);
   void updateMosaicCursorStatus(double imgX, double imgY, double mmX,
                                 double mmY, bool inBounds);
@@ -295,6 +301,9 @@ private:
   void updateScanCompositeBuffer(const QImage &image, double stageXmm,
                                  double stageYmm);
   void saveScanCompositeBuffer();
+  void finalizeScanRegionAsync(bool completed, bool saveComposite);
+  void reapFinishedScanFinalizers();
+  void waitForScanFinalizers();
 
   // Camera
   MindVisionCamera *m_camera = nullptr;
@@ -304,6 +313,7 @@ private:
   bool m_recordingRequested = false;
   bool m_remoteRecordingTarget = false;
   double m_currentFps = 30.0;
+  double m_serverFps = 0.0;
   double m_lastUiUpdateTime = 0.0;
   double m_lastMosaicUpdateTime = 0.0;
   std::uint64_t m_framesReceivedCount = 0;
@@ -378,8 +388,31 @@ private:
     double m_scanRecordFpsMeasured = 0.0;
     int m_scanRecordFramesWritten = 0;
     int m_scanRecordFramesDropped = 0;
-    QImage m_scanCompositeImage;
-    QImage m_scanCompositeCoverage;
+    struct ScanCompositeTile {
+        std::vector<std::uint8_t> rgb; // tileW * tileH * 3 (RGB888, initialized to 255 = white)
+        std::vector<std::uint8_t> cov; // tileW * tileH (0..255 quality, initialized to 0)
+    };
+    struct ScanCompositeBuffer {
+        static constexpr int kTileSize = 512;
+        int widthPx = 0;
+        int heightPx = 0;
+        int tilesX = 0;
+        int tilesY = 0;
+        std::vector<std::unique_ptr<ScanCompositeTile>> tiles;
+
+        bool isValid() const { return widthPx > 0 && heightPx > 0 && !tiles.empty(); }
+        int tileWidth(int tx) const
+        {
+            const int rem = widthPx - tx * kTileSize;
+            return rem < kTileSize ? rem : kTileSize;
+        }
+        int tileHeight(int ty) const
+        {
+            const int rem = heightPx - ty * kTileSize;
+            return rem < kTileSize ? rem : kTileSize;
+        }
+    };
+    std::shared_ptr<ScanCompositeBuffer> m_scanCompositeBuffer;
     int m_scanCompositeWidthPx = 0;
     int m_scanCompositeHeightPx = 0;
     int m_scanCompositeSourceFrameWidthPx = 0;
@@ -391,6 +424,13 @@ private:
     int m_scanCompositeLastSegment = -1;
     double m_scanCompositeLastPoseXMm = 0.0;
     double m_scanCompositeLastPoseYMm = 0.0;
+
+    struct ScanFinalizeWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<ScanFinalizeWorker> m_scanFinalizeWorkers;
+    std::atomic<int> m_pendingScanFinalizers{0};
 
   struct ScanFrameMetadata {
     int frameIndex = 0;
@@ -585,6 +625,7 @@ private:
   QComboBox *m_comboMicroscopeMode = nullptr;
   QLineEdit *m_editRemoteHost = nullptr;
   QSpinBox *m_spinRemotePort = nullptr;
+  QComboBox *m_comboRemoteStreamFormat = nullptr;
   QSpinBox *m_spinRemoteJpegQuality = nullptr;
   QCheckBox *m_chkRemoteRecordOnServer = nullptr;
   QPushButton *m_btnConnectCamera = nullptr;

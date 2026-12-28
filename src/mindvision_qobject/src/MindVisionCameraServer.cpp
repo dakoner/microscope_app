@@ -28,7 +28,8 @@
 
 namespace {
 // Maximum queued bytes per client socket before dropping preview frames for that client
-constexpr qint64 kMaxPendingSocketBytes = 2 * 1024 * 1024;
+// (4 MB holds ~3 raw 1280x1024 Bayer8 frames so TCP stays saturated without high latency).
+constexpr qint64 kMaxPendingSocketBytes = 4 * 1024 * 1024;
 constexpr double kMinimumExposureMs = 0.001;
 
 std::string mcpJsonResult(bool ok, const QString &message,
@@ -191,6 +192,9 @@ public:
 
         connect(m_camera, &MindVisionCamera::frameReady,
                 this, &MindVisionCameraServerPrivate::onCameraFrameReady);
+        connect(m_camera, &MindVisionCamera::rawFrameReady,
+                this, &MindVisionCameraServerPrivate::onCameraRawFrameReady,
+                Qt::DirectConnection);
         connect(m_camera, &MindVisionCamera::fpsChanged,
                 this, &MindVisionCameraServerPrivate::onCameraFpsChanged);
         connect(m_camera, &MindVisionCamera::queueStatsChanged,
@@ -838,6 +842,7 @@ public slots:
                 m_camera->stop();
             }
         }
+        updateRawCaptureMode();
     }
 
     void onClientReadyRead(ClientSession *session)
@@ -889,11 +894,13 @@ public slots:
 
         if (cmd == "open") {
             if (params.contains("jpeg_quality")) {
-                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality), 0, 100);
+                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality),
+                                                  CameraNet::kStreamQualityRawBayer8, 100);
                 m_jpegQuality = session->jpegQuality;
             }
             ok = m_camera->isOpen() ? true : m_camera->open();
             if (ok) {
+                updateRawCaptureMode();
                 updateCachedTelemetry();
             } else {
                 errorMsg = "Failed to open camera on remote host.";
@@ -911,20 +918,26 @@ public slots:
                 m_camera->stop();
                 m_camera->close();
             }
+            updateRawCaptureMode();
             ok = true;
         } else if (cmd == "start") {
             if (params.contains("jpeg_quality")) {
-                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality), 0, 100);
+                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality),
+                                                  CameraNet::kStreamQualityRawBayer8, 100);
                 m_jpegQuality = session->jpegQuality;
             }
+            session->streaming = true;
+            updateRawCaptureMode();
             if (!m_camera->isOpen()) {
                 m_camera->open();
             }
             ok = m_camera->isRunning() ? true : m_camera->start();
             if (ok) {
-                session->streaming = true;
+                updateRawCaptureMode();
                 updateCachedTelemetry();
             } else {
+                session->streaming = false;
+                updateRawCaptureMode();
                 errorMsg = "Failed to start camera stream on remote host.";
             }
         } else if (cmd == "stop") {
@@ -939,18 +952,21 @@ public slots:
             if (!anyOtherStreaming && !m_keepCameraOpen && !m_videoThread->isRunning()) {
                 m_camera->stop();
             }
+            updateRawCaptureMode();
             ok = true;
         } else if (cmd == "get_state" || cmd == "ping") {
             updateCachedTelemetry();
             ok = true;
         } else if (cmd == "set_stream_config") {
             if (params.contains("jpeg_quality")) {
-                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality), 0, 100);
+                session->jpegQuality = std::clamp(params.value("jpeg_quality").toInt(m_jpegQuality),
+                                                  CameraNet::kStreamQualityRawBayer8, 100);
                 m_jpegQuality = session->jpegQuality;
             }
             if (params.contains("stream_enabled")) {
                 session->streaming = params.value("stream_enabled").toBool(true);
             }
+            updateRawCaptureMode();
             ok = true;
         } else if (cmd == "set_auto_exposure") {
             ok = m_camera->setAutoExposure(params.value("enabled").toBool(true));
@@ -1025,6 +1041,7 @@ public slots:
             if (!m_videoThread->isRunning()) {
                 m_videoThread->startRecording(width, height, fps, filename);
                 m_lastRecordingFile = QFileInfo(filename).absoluteFilePath();
+                updateRawCaptureMode();
                 emit q->logMessage(QString("Server recording started: %1").arg(m_lastRecordingFile));
             }
             extraResult["filename"] = m_lastRecordingFile;
@@ -1034,6 +1051,7 @@ public slots:
                 m_videoThread->stopRecording();
                 emit q->logMessage(QString("Server recording stopped: %1").arg(m_lastRecordingFile));
             }
+            updateRawCaptureMode();
             extraResult["filename"] = m_lastRecordingFile;
             ok = true;
         } else if (cmd == "stage_subscribe") {
@@ -1115,6 +1133,119 @@ public slots:
         }
     }
 
+    void updateRawCaptureMode()
+    {
+        bool anyRawBayer = false;
+        bool anyRgbOrJpeg = false;
+        for (const ClientSession *c : std::as_const(m_clients)) {
+            if (!c->streaming) {
+                continue;
+            }
+            if (c->jpegQuality == CameraNet::kStreamQualityRawBayer8) {
+                anyRawBayer = true;
+            } else {
+                anyRgbOrJpeg = true;
+            }
+        }
+        const bool needRgb = anyRgbOrJpeg || (m_videoThread && m_videoThread->isRunning());
+        if (!anyRawBayer) {
+            m_hasReceivedRawFrame = false;
+        }
+        if (m_camera) {
+            m_camera->setRawCaptureMode(anyRawBayer, anyRawBayer && !needRgb);
+        }
+    }
+
+    // Invoked directly on the camera capture thread: coalesce latest raw Bayer8 frame
+    // without blocking capture or growing the Qt event queue.
+    void onCameraRawFrameReady(QByteArray rawData, int width, int height, quint8 encoding, qint64 timestampMs)
+    {
+        if (rawData.isEmpty() || width <= 0 || height <= 0) {
+            return;
+        }
+        bool shouldInvoke = false;
+        {
+            QMutexLocker locker(&m_rawFrameMutex);
+            m_pendingRawData = std::move(rawData);
+            m_pendingRawWidth = width;
+            m_pendingRawHeight = height;
+            m_pendingRawEncoding = encoding;
+            m_pendingRawTimestampMs = timestampMs;
+            if (!m_rawFlushScheduled) {
+                m_rawFlushScheduled = true;
+                shouldInvoke = true;
+            }
+        }
+        if (shouldInvoke) {
+            QMetaObject::invokeMethod(this, &MindVisionCameraServerPrivate::flushLatestRawFrame,
+                                      Qt::QueuedConnection);
+        }
+    }
+
+    void flushLatestRawFrame()
+    {
+        QByteArray rawData;
+        int width = 0;
+        int height = 0;
+        quint8 encoding = 0;
+        qint64 timestampMs = 0;
+        {
+            QMutexLocker locker(&m_rawFrameMutex);
+            rawData = std::move(m_pendingRawData);
+            width = m_pendingRawWidth;
+            height = m_pendingRawHeight;
+            encoding = m_pendingRawEncoding;
+            timestampMs = m_pendingRawTimestampMs;
+            m_rawFlushScheduled = false;
+        }
+        if (rawData.isEmpty() || width <= 0 || height <= 0) {
+            return;
+        }
+
+        m_hasReceivedRawFrame = true;
+        m_lastFrameWidth = width;
+        m_lastFrameHeight = height;
+        m_latestRawSnapshotData = rawData;
+        m_latestRawSnapshotWidth = width;
+        m_latestRawSnapshotHeight = height;
+        m_latestRawSnapshotEncoding = encoding;
+
+        bool anyReadyRawClient = false;
+        for (const ClientSession *c : std::as_const(m_clients)) {
+            if (c->streaming && c->jpegQuality == CameraNet::kStreamQualityRawBayer8 &&
+                c->socket && c->socket->state() == QAbstractSocket::ConnectedState &&
+                c->socket->bytesToWrite() <= kMaxPendingSocketBytes) {
+                anyReadyRawClient = true;
+                break;
+            }
+        }
+        if (!anyReadyRawClient) {
+            return;
+        }
+
+        CameraNet::FramePacketHeader hdr;
+        hdr.timestampMs = timestampMs;
+        hdr.width = static_cast<quint32>(width);
+        hdr.height = static_cast<quint32>(height);
+        hdr.encoding = encoding;
+        hdr.exposureTimeMs = m_cachedExposureMs;
+        hdr.analogGain = m_cachedAnalogGain;
+        hdr.autoExposure = m_cachedAutoExposure;
+        hdr.remoteRecording = m_videoThread->isRunning();
+        hdr.aeTarget = static_cast<quint8>(std::clamp(m_cachedAeTarget, 0, 255));
+
+        const QByteArray packet = CameraNet::packFramePacket(hdr, rawData);
+        for (ClientSession *c : std::as_const(m_clients)) {
+            if (!c->streaming || c->jpegQuality != CameraNet::kStreamQualityRawBayer8 ||
+                !c->socket || c->socket->state() != QAbstractSocket::ConnectedState) {
+                continue;
+            }
+            if (c->socket->bytesToWrite() <= kMaxPendingSocketBytes) {
+                c->socket->write(packet);
+            }
+        }
+    }
+
     void onCameraFrameReady(QImage image, qint64 timestampMs)
     {
         if (image.isNull()) {
@@ -1132,11 +1263,15 @@ public slots:
         bool anyReadyClient = false;
         int targetQuality = m_jpegQuality;
         for (const ClientSession *c : std::as_const(m_clients)) {
-            if (c->streaming && c->socket &&
+            const bool wantsEncodedOrFallback =
+                (c->jpegQuality >= 0) || (!m_hasReceivedRawFrame);
+            if (c->streaming && wantsEncodedOrFallback && c->socket &&
                 c->socket->state() == QAbstractSocket::ConnectedState &&
                 c->socket->bytesToWrite() <= kMaxPendingSocketBytes) {
                 anyReadyClient = true;
-                targetQuality = c->jpegQuality;
+                targetQuality = (c->jpegQuality < 0)
+                    ? CameraNet::kStreamQualityRawRgb888
+                    : c->jpegQuality;
                 break;
             }
         }
@@ -1161,7 +1296,10 @@ public slots:
     void broadcastFramePacket(QByteArray packet)
     {
         for (ClientSession *c : std::as_const(m_clients)) {
-            if (!c->streaming || !c->socket || c->socket->state() != QAbstractSocket::ConnectedState) {
+            const bool wantsEncodedOrFallback =
+                (c->jpegQuality >= 0) || (!m_hasReceivedRawFrame);
+            if (!c->streaming || !wantsEncodedOrFallback ||
+                !c->socket || c->socket->state() != QAbstractSocket::ConnectedState) {
                 continue;
             }
             if (c->socket->bytesToWrite() <= kMaxPendingSocketBytes) {
@@ -1217,6 +1355,18 @@ public:
     bool m_keepCameraOpen = false;
 
     QImage m_latestFrame;
+    QMutex m_rawFrameMutex;
+    QByteArray m_pendingRawData;
+    int m_pendingRawWidth = 0;
+    int m_pendingRawHeight = 0;
+    quint8 m_pendingRawEncoding = 0;
+    qint64 m_pendingRawTimestampMs = 0;
+    bool m_rawFlushScheduled = false;
+    bool m_hasReceivedRawFrame = false;
+    QByteArray m_latestRawSnapshotData;
+    int m_latestRawSnapshotWidth = 0;
+    int m_latestRawSnapshotHeight = 0;
+    quint8 m_latestRawSnapshotEncoding = 0;
     int m_lastFrameWidth = 0;
     int m_lastFrameHeight = 0;
     double m_lastFps = 0.0;
@@ -1331,7 +1481,7 @@ bool MindVisionCameraServer::isSyntheticMode() const
 
 void MindVisionCameraServer::setJpegQuality(int quality)
 {
-    d->m_jpegQuality = std::clamp(quality, 0, 100);
+    d->m_jpegQuality = std::clamp(quality, CameraNet::kStreamQualityRawBayer8, 100);
 }
 
 int MindVisionCameraServer::jpegQuality() const
@@ -1522,7 +1672,16 @@ std::string MindVisionCameraServer::mcpStopCameraJson()
 
 std::string MindVisionCameraServer::mcpSnapshotJson()
 {
-    if (d->m_latestFrame.isNull()) {
+    QImage snapFrame = d->m_latestFrame;
+    if (snapFrame.isNull() && !d->m_latestRawSnapshotData.isEmpty() &&
+        d->m_latestRawSnapshotWidth > 0 && d->m_latestRawSnapshotHeight > 0) {
+        snapFrame = CameraNet::debayer8ToRgb888(
+            reinterpret_cast<const uchar *>(d->m_latestRawSnapshotData.constData()),
+            d->m_latestRawSnapshotWidth,
+            d->m_latestRawSnapshotHeight,
+            d->m_latestRawSnapshotEncoding);
+    }
+    if (snapFrame.isNull()) {
         return mcpJsonResult(false, QStringLiteral("No camera frame is available. Start the camera and wait for a frame."));
     }
 
@@ -1530,7 +1689,7 @@ std::string MindVisionCameraServer::mcpSnapshotJson()
     snapDir.mkpath(QStringLiteral("."));
     const QString filename = snapDir.filePath(
         QString("snapshot_%1.png").arg(QDateTime::currentMSecsSinceEpoch()));
-    if (!d->m_latestFrame.save(filename)) {
+    if (!snapFrame.save(filename)) {
         return mcpJsonResult(false, QStringLiteral("Could not save the snapshot."));
     }
     const QString absPath = QFileInfo(filename).absoluteFilePath();

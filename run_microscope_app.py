@@ -104,7 +104,7 @@ def _apply_cli_options(argv: list[str]) -> tuple[list[str], argparse.Namespace]:
     parser.add_argument(
         "--camera-jpeg-quality",
         type=int,
-        help="Remote stream JPEG quality (1..100, or 0 for uncompressed raw RGB888).",
+        help="Remote stream quality (-1 = raw Bayer8 lossless, 0 = raw RGB888 lossless, 1..100 = JPEG quality).",
     )
     parser.add_argument(
         "--camera-remote-record",

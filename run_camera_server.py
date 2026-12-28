@@ -69,7 +69,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--jpeg-quality",
         type=int,
         default=int(os.environ.get("MICROSCOPE_CAMERA_JPEG_QUALITY", "85")),
-        help="Default JPEG quality (1..100, or 0 for raw RGB888; default: 85).",
+        help="Default stream format/quality (-1 for raw Bayer8 lossless, 0 for raw RGB888, 1..100 for JPEG; default: 85).",
     )
     parser.add_argument(
         "-r",
