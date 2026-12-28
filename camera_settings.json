@@ -2,9 +2,9 @@
     "auto_exposure": false,
     "camera_mode": "remote",
     "cnc_controller_port": "ttyUSB0",
-    "exposure_time": 5.381,
-    "gain": 7,
-    "led_controller_port": "COM3",
+    "exposure_time": 4.338,
+    "gain": 5,
+    "led_controller_port": "",
     "microscope_mode": "inverted",
     "remote_camera_host": "gork",
     "remote_camera_port": 8766,
@@ -16,7 +16,7 @@
     "scan_scale_y_px_per_mm": 831.84,
     "stage_auto_connect": true,
     "wb_auto": false,
-    "wb_blue_gain": 222,
-    "wb_green_gain": 123,
-    "wb_red_gain": 100
+    "wb_blue_gain": 100,
+    "wb_green_gain": 256,
+    "wb_red_gain": 400
 }

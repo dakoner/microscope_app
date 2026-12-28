@@ -224,61 +224,6 @@ static void appendPlainTextBlock(QPlainTextEdit *widget, const QString &text)
     widget->ensureCursorVisible();
 }
 
-static bool saveQImageAsBigTiff(const QImage &image, const QString &outputPath, QString *errorMessage)
-{
-    if (image.isNull()) {
-        if (errorMessage)
-            *errorMessage = "image is empty";
-        return false;
-    }
-
-    const QImage rgbImage = image.convertToFormat(QImage::Format_RGB888);
-    const QByteArray encodedPath = QFile::encodeName(outputPath);
-    TIFF *tiff = TIFFOpen(encodedPath.constData(), "w8");
-    if (!tiff) {
-        if (errorMessage)
-            *errorMessage = "could not open BigTIFF for writing";
-        return false;
-    }
-
-    const uint32_t width = static_cast<uint32_t>(rgbImage.width());
-    const uint32_t height = static_cast<uint32_t>(rgbImage.height());
-
-    bool ok = true;
-    QString failureReason;
-
-    ok = ok && TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, width) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, height) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, 3) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 8) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_COMPRESSION, COMPRESSION_LZW) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL) == 1;
-    ok = ok && TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tiff, 0)) == 1;
-
-    if (!ok) {
-        failureReason = "could not configure TIFF fields";
-    } else {
-        for (uint32_t row = 0; row < height; ++row) {
-            if (TIFFWriteScanline(tiff,
-                                  const_cast<uchar *>(rgbImage.constScanLine(static_cast<int>(row))),
-                                  row,
-                                  0) != 1) {
-                ok = false;
-                failureReason = QString("failed while writing row %1").arg(row);
-                break;
-            }
-        }
-    }
-
-    if (TIFFClose(tiff), !ok && errorMessage)
-        *errorMessage = failureReason;
-
-    return ok;
-}
-
 template <typename CompositeBuffer>
 static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
                                             const QString &outputPath,
@@ -5120,9 +5065,13 @@ void MainWindow::onMotionTrackToggled(bool checked)
     } else {
         m_motionTracker.reset();
         m_latestMotionTracks.clear();
+#if MICROSCOPE_ENABLE_YOLO
         if (!m_yoloInferenceActive) {
             m_trackingPausedForJog = false;
         }
+#else
+        m_trackingPausedForJog = false;
+#endif
         log("Moving object tracking stopped.");
     }
     updateMotionTrackingUi(true);
