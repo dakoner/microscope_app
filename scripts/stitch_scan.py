@@ -16,9 +16,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+import os
+import struct
+import threading
 import time
+import zlib
 from pathlib import Path
 
 import cv2
@@ -358,6 +363,172 @@ def _make_feather_weight(h: int, w: int, power: float = 4.0) -> np.ndarray:
     return np.maximum(mask, 1e-5).astype(np.float32)
 
 
+class _KeyframeStore:
+    """In-RAM or flat-file disk-backed JPEG-98 keyframe cache (thread-safe reads)."""
+
+    def __init__(self, disk_path: Path | None = None):
+        self.disk_path = disk_path
+        self._mem: dict[int, np.ndarray] = {}
+        self._disk_index: dict[int, tuple[int, int]] = {}
+        self._wfp = open(disk_path, "wb") if disk_path is not None else None
+        self._total_bytes = 0
+        self._tls = threading.local()
+        self._rfps: list = []
+        self._lock = threading.Lock()
+
+    def put(self, f_idx: int, jpg_buf: np.ndarray) -> None:
+        raw = jpg_buf.tobytes()
+        n = len(raw)
+        self._total_bytes += n
+        if self._wfp is not None:
+            off = self._wfp.tell()
+            self._wfp.write(raw)
+            self._disk_index[f_idx] = (off, n)
+        else:
+            self._mem[f_idx] = jpg_buf
+
+    def finish_writes(self) -> None:
+        if self._wfp is not None:
+            self._wfp.flush()
+            self._wfp.close()
+            self._wfp = None
+
+    def __contains__(self, f_idx: int) -> bool:
+        return (f_idx in self._disk_index) if self.disk_path is not None else (f_idx in self._mem)
+
+    def __len__(self) -> int:
+        return len(self._disk_index) if self.disk_path is not None else len(self._mem)
+
+    def keys(self):
+        return self._disk_index.keys() if self.disk_path is not None else self._mem.keys()
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    def _get_rfp(self):
+        rfp = getattr(self._tls, "rfp", None)
+        if rfp is None:
+            rfp = open(self.disk_path, "rb")
+            self._tls.rfp = rfp
+            with self._lock:
+                self._rfps.append(rfp)
+        return rfp
+
+    def get_bgr(self, f_idx: int) -> np.ndarray:
+        if self.disk_path is not None:
+            off, n = self._disk_index[f_idx]
+            rfp = self._get_rfp()
+            rfp.seek(off)
+            raw = rfp.read(n)
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        return cv2.imdecode(self._mem[f_idx], cv2.IMREAD_COLOR)
+
+    def close(self) -> None:
+        if self._wfp is not None:
+            try:
+                self._wfp.close()
+            except Exception:
+                pass
+            self._wfp = None
+        for rfp in self._rfps:
+            try:
+                rfp.close()
+            except Exception:
+                pass
+        self._rfps.clear()
+        self._mem.clear()
+        self._disk_index.clear()
+        if self.disk_path is not None and self.disk_path.exists():
+            try:
+                self.disk_path.unlink()
+            except Exception:
+                pass
+
+
+class _StreamingBigTiffWriter:
+    """Zero-dependency streaming BigTIFF writer (RGB8, Deflate + Horizontal Predictor).
+
+    Writes Y-bands directly to disk with 64-bit offsets so arbitrarily large
+    gigapixel mosaics (>4 GB) stream out in constant RAM.
+    """
+
+    def __init__(self, path: Path, width: int, height: int, rows_per_strip: int = 64, compress_level: int = 3):
+        self.path = Path(path)
+        self.width = int(width)
+        self.height = int(height)
+        self.rows_per_strip = int(rows_per_strip)
+        self.compress_level = int(compress_level)
+        self.offsets: list[int] = []
+        self.bytecounts: list[int] = []
+        self.rows_written = 0
+        self.fp = open(self.path, "wb")
+        self.fp.write(struct.pack("<2sHHHQ", b"II", 43, 8, 0, 0))
+        self._pool = ThreadPoolExecutor(max_workers=min(8, max(1, os.cpu_count() or 4)))
+
+    @staticmethod
+    def _encode_strip(strip_bgr: np.ndarray, level: int) -> bytes:
+        rgb = np.ascontiguousarray(strip_bgr[:, :, ::-1])
+        pred = np.empty_like(rgb)
+        pred[:, 0, :] = rgb[:, 0, :]
+        if rgb.shape[1] > 1:
+            pred[:, 1:, :] = rgb[:, 1:, :] - rgb[:, :-1, :]
+        return zlib.compress(pred.tobytes(), level)
+
+    def write_band_bgr(self, band_bgr: np.ndarray) -> None:
+        h = band_bgr.shape[0]
+        slices = [band_bgr[y:min(h, y + self.rows_per_strip)] for y in range(0, h, self.rows_per_strip)]
+        if len(slices) > 1:
+            compressed = list(self._pool.map(lambda s: self._encode_strip(s, self.compress_level), slices))
+        else:
+            compressed = [self._encode_strip(slices[0], self.compress_level)]
+        for comp in compressed:
+            self.offsets.append(self.fp.tell())
+            self.bytecounts.append(len(comp))
+            self.fp.write(comp)
+        self.rows_written += h
+
+    def close(self) -> None:
+        try:
+            self._pool.shutdown(wait=True)
+            if self.rows_written != self.height:
+                raise RuntimeError(f"BigTIFF row mismatch: expected {self.height}, wrote {self.rows_written}")
+            n_strips = len(self.offsets)
+            if n_strips > 1:
+                off_pos = self.fp.tell()
+                self.fp.write(struct.pack(f"<{n_strips}Q", *self.offsets))
+                bc_pos = self.fp.tell()
+                self.fp.write(struct.pack(f"<{n_strips}Q", *self.bytecounts))
+            else:
+                off_pos = self.offsets[0]
+                bc_pos = self.bytecounts[0]
+
+            ifd_pos = self.fp.tell()
+            entries = [
+                (256, 4, 1, struct.pack("<Q", self.width)),
+                (257, 4, 1, struct.pack("<Q", self.height)),
+                (258, 3, 3, struct.pack("<HHH2x", 8, 8, 8)),
+                (259, 3, 1, struct.pack("<Q", 8)),  # ADOBE_DEFLATE
+                (262, 3, 1, struct.pack("<Q", 2)),  # RGB
+                (273, 16, n_strips, struct.pack("<Q", off_pos)),
+                (274, 3, 1, struct.pack("<Q", 1)),  # TOPLEFT
+                (277, 3, 1, struct.pack("<Q", 3)),
+                (278, 4, 1, struct.pack("<Q", self.rows_per_strip)),
+                (279, 16, n_strips, struct.pack("<Q", bc_pos)),
+                (284, 3, 1, struct.pack("<Q", 1)),  # CONTIG
+                (317, 3, 1, struct.pack("<Q", 2)),  # HORIZONTAL predictor
+            ]
+            self.fp.write(struct.pack("<Q", len(entries)))
+            for tag, typ, cnt, val8 in entries:
+                self.fp.write(struct.pack("<HHQ", tag, typ, cnt) + val8)
+            self.fp.write(struct.pack("<Q", 0))
+            self.fp.seek(8)
+            self.fp.write(struct.pack("<Q", ifd_pos))
+        finally:
+            self.fp.close()
+
+
 def _iter_selected_frames(mkv_path: Path, selected: set[int], max_idx: int, rot_deg: int):
     """Stream MKV sequentially, decoding only frame indices in `selected`."""
     cap = cv2.VideoCapture(str(mkv_path))
@@ -453,27 +624,105 @@ def stitch_scan(
     n_kf = len(all_keyframes)
     print(f"Selected {n_kf}/{n_meta} keyframes across {len(seg_ids)} strips (target step={target_step_px:.0f} px)", flush=True)
 
-    # --- Single MKV pass: decode ONLY selected keyframes and cache as fast in-RAM buffers ---
-    kf_encoded: dict[int, np.ndarray] = {}
+    # --- Single MKV pass: decode ONLY selected keyframes and cache (RAM or disk for large scans) ---
+    use_disk_cache = n_kf > 2500
+    cache_path = (scan_dir / ".stitch_kf_cache.bin") if use_disk_cache else None
+    kf_store = _KeyframeStore(disk_path=cache_path)
+    try:
+        return _stitch_scan_impl(
+            scan_dir=scan_dir,
+            output_path=output_path,
+            mkv_path=mkv_path,
+            t0=t0,
+            H=H,
+            W=W,
+            scale_x=scale_x,
+            scale_y=scale_y,
+            rot_deg=rot_deg,
+            x_min=x_min,
+            y_min=y_min,
+            x_max=x_max,
+            y_max=y_max,
+            fov_x_mm=fov_x_mm,
+            fov_y_mm=fov_y_mm,
+            stage_x_mm=stage_x_mm,
+            stage_y_mm=stage_y_mm,
+            init_x_all=init_x_all,
+            init_y_all=init_y_all,
+            seg_arr=seg_arr,
+            seg_ids=seg_ids,
+            kf_segs=kf_segs,
+            all_keyframes=all_keyframes,
+            kf_set=kf_set,
+            kf_to_pos=kf_to_pos,
+            n_kf=n_kf,
+            kf_store=kf_store,
+            flatfield=flatfield,
+            min_corr=min_corr,
+            min_peak_margin=min_peak_margin,
+            save_debug_dir=save_debug_dir,
+        )
+    finally:
+        kf_store.close()
+
+
+def _stitch_scan_impl(
+    *,
+    scan_dir: Path,
+    output_path: Path | None,
+    mkv_path: Path,
+    t0: float,
+    H: int,
+    W: int,
+    scale_x: float,
+    scale_y: float,
+    rot_deg: int,
+    x_min: float,
+    y_min: float,
+    x_max: float,
+    y_max: float,
+    fov_x_mm: float,
+    fov_y_mm: float,
+    stage_x_mm: np.ndarray,
+    stage_y_mm: np.ndarray,
+    init_x_all: np.ndarray,
+    init_y_all: np.ndarray,
+    seg_arr: np.ndarray,
+    seg_ids: list[int],
+    kf_segs: dict[int, list[int]],
+    all_keyframes: list[int],
+    kf_set: set[int],
+    kf_to_pos: dict[int, int],
+    n_kf: int,
+    kf_store: _KeyframeStore,
+    flatfield: bool,
+    min_corr: float,
+    min_peak_margin: float,
+    save_debug_dir: Path | None,
+) -> Path:
     sample_step = max(1, n_kf // 64)
     sample_kf_positions = set(range(0, n_kf, sample_step))
     samples: list[np.ndarray] = []
     t_dec = time.perf_counter()
+    log_every = 1000 if n_kf > 2500 else 400
     for f_idx, bgr in _iter_selected_frames(mkv_path, kf_set, max(all_keyframes), rot_deg):
         pos = kf_to_pos[f_idx]
         if pos in sample_kf_positions:
             samples.append(bgr.copy())
-        # Quality-98 JPEG is visually indistinguishable while keeping ~2,200 keyframes in ~400 MB RAM
         ok_enc, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 98])
         if ok_enc:
-            kf_encoded[f_idx] = buf
-        if (len(kf_encoded) % 400) == 0:
-            print(f"  Decoded {len(kf_encoded)}/{n_kf} keyframes ({time.perf_counter() - t_dec:.1f}s)...", flush=True)
+            kf_store.put(f_idx, buf)
+        if (len(kf_store) % log_every) == 0:
+            dt = time.perf_counter() - t_dec
+            eta = dt * (n_kf - len(kf_store)) / max(1, len(kf_store))
+            print(f"  Decoded {len(kf_store)}/{n_kf} keyframes ({dt:.1f}s elapsed, ~{eta:.0f}s left)...", flush=True)
+    kf_store.finish_writes()
 
-    if not samples or not kf_encoded:
+    if not samples or len(kf_store) == 0:
         raise RuntimeError("No keyframes decoded from MKV.")
-    print(f"  Decoded & cached {len(kf_encoded)} keyframes in {time.perf_counter() - t_dec:.1f}s "
-          f"({sum(b.nbytes for b in kf_encoded.values()) / 1e6:.1f} MB RAM)", flush=True)
+    cache_kind = f"disk {kf_store.disk_path.name}" if kf_store.disk_path is not None else "RAM"
+    print(f"  Decoded & cached {len(kf_store)} keyframes in {time.perf_counter() - t_dec:.1f}s "
+          f"({kf_store.total_bytes / 1e6:.1f} MB in {cache_kind})", flush=True)
 
     sample_stack = np.stack(samples, axis=0).astype(np.float32)
     del samples
@@ -498,8 +747,7 @@ def stitch_scan(
         gain_map = None
     del bright_bgr
 
-    def _get_kf_bgr(f_idx: int) -> np.ndarray:
-        return cv2.imdecode(kf_encoded[f_idx], cv2.IMREAD_COLOR)
+    _get_kf_bgr = kf_store.get_bgr
 
     if len(seg_ids) >= 2:
         nom_step_px = float(np.median([
@@ -514,81 +762,100 @@ def stitch_scan(
     r_px0 = max(0, min(W - 32, W - r_pw_est - r_margin_r))
     r_px1 = W - r_margin_r
 
-    # --- Step 1: Intra-strip optical registration from cached keyframes ---
+    # --- Step 1: Intra-strip optical registration from cached keyframes (parallel per strip) ---
     print("\n--- Step 1: Keyframe intra-strip optical registration ---", flush=True)
     right_band_stds = np.zeros(n_kf, dtype=np.float32)
     raw_edges_by_seg: dict[int, list[tuple[int, int, float, float, float, float, float, int]]] = {sid: [] for sid in seg_ids}
-    local_k_by_fidx: dict[int, int] = {}
-    for sid, kfs in kf_segs.items():
-        for k, f_idx in enumerate(kfs):
-            local_k_by_fidx[f_idx] = k
+    decoded_kfs = set(kf_store.keys())
 
-    prev_hp: np.ndarray | None = None
-    prev_fidx = -1
-    prev_seg = -1
-    decoded_kfs = set(kf_encoded.keys())
+    def _process_strip_step1(sid: int):
+        kfs = [f for f in kf_segs[sid] if f in decoded_kfs]
+        n_strip_kfs = len(kfs)
+        edges: list[tuple[int, int, float, float, float, float, float, int]] = []
+        r_stds_local: list[tuple[int, float]] = []
+        scales_y_local: list[float] = []
+        tilts_x_local: list[float] = []
+        rej_a = rej_s = rej_o = 0
+        prev_hp: np.ndarray | None = None
+        prev_fidx = -1
+        for k_cur, f_idx in enumerate(kfs):
+            bgr = _get_kf_bgr(f_idx)
+            cur_hp = _highpass_channel(bgr, bg_median, best_chan)
+            del bgr
+            r_stds_local.append((kf_to_pos[f_idx], float(cur_hp[80:H - 80, r_px0:r_px1].std())))
+            if prev_hp is not None:
+                k_prev = k_cur - 1
+                pred_dx = float(init_x_all[f_idx] - init_x_all[prev_fidx])
+                pred_dy = float(init_y_all[f_idx] - init_y_all[prev_fidx])
+                is_endpoint = (k_prev == 0) or (k_cur >= n_strip_kfs - 1)
+                base_ry = 210 if is_endpoint else 96
+                avail_ry = max(56, min(base_ry, (H - 80 - 220 - int(abs(pred_dy))) // 2 - 8))
+                suppress_zero = float(np.hypot(pred_dx, pred_dy)) > 35.0
+                m = _match_pair_subpixel(
+                    prev_hp, cur_hp, -pred_dx, -pred_dy,
+                    search_rx=48, search_ry=avail_ry, ds=2,
+                    suppress_zero_shift=suppress_zero,
+                )
+                if m is not None:
+                    fdx, fdy, corr, pstd, margin = m
+                    meas_dx = -fdx
+                    meas_dy = -fdy
+                    corr_ok = (
+                        (corr >= min_corr and margin >= min_peak_margin)
+                        or (corr >= max(0.60, min_corr - 0.14) and margin >= max(0.05, min_peak_margin))
+                        or (corr >= 0.42 and margin >= max(0.09, min_peak_margin * 1.6))
+                    )
+                    if pstd >= 2.5 and corr_ok:
+                        if suppress_zero and np.hypot(meas_dx, meas_dy) < 12.0:
+                            rej_s += 1
+                        elif abs(meas_dx - pred_dx) < 44.0 and abs(meas_dy - pred_dy) < (avail_ry - 5.0):
+                            dy_mm = float(stage_y_mm[f_idx] - stage_y_mm[prev_fidx])
+                            edges.append((k_prev, k_cur, meas_dx, meas_dy, corr, margin, dy_mm, avail_ry))
+                            if (not is_endpoint) and abs(dy_mm) > 0.12 and abs(meas_dy) > 80.0 and corr >= min_corr and margin >= max(0.06, min_peak_margin):
+                                scales_y_local.append(meas_dy / dy_mm)
+                                tilts_x_local.append(meas_dx / meas_dy)
+                        else:
+                            rej_o += 1
+                    elif pstd >= 2.5 and corr >= max(0.60, min_corr - 0.14) and margin < min_peak_margin:
+                        rej_a += 1
+            prev_hp = cur_hp
+            prev_fidx = f_idx
+        return sid, edges, r_stds_local, scales_y_local, tilts_x_local, rej_a, rej_s, rej_o
+
+    t_s1 = time.perf_counter()
     obs_scales_y: list[float] = []
     obs_tilts_x: list[float] = []
     rejected_ambig = 0
     rejected_static = 0
     rejected_outlier = 0
 
-    for f_idx in all_keyframes:
-        if f_idx not in kf_encoded:
-            continue
-        bgr = _get_kf_bgr(f_idx)
-        cur_hp = _highpass_channel(bgr, bg_median, best_chan)
-        del bgr
-        right_band_stds[kf_to_pos[f_idx]] = float(cur_hp[80:H - 80, r_px0:r_px1].std())
-
-        cur_seg = int(seg_arr[f_idx])
-        if prev_hp is not None and cur_seg == prev_seg:
-            pred_dx = float(init_x_all[f_idx] - init_x_all[prev_fidx])
-            pred_dy = float(init_y_all[f_idx] - init_y_all[prev_fidx])
-            k_prev = local_k_by_fidx[prev_fidx]
-            k_cur = local_k_by_fidx[f_idx]
-            n_strip_kfs = len(kf_segs[cur_seg])
-            # Allow wide Y search at strip acceleration/deceleration endpoints where
-            # CNC poll lag transitions from stationary (0 lag) to full cruise speed.
-            is_endpoint = (k_prev == 0) or (k_cur >= n_strip_kfs - 1)
-            base_ry = 210 if is_endpoint else 96
-            avail_ry = max(56, min(base_ry, (H - 80 - 220 - int(abs(pred_dy))) // 2 - 8))
-            suppress_zero = float(np.hypot(pred_dx, pred_dy)) > 35.0
-            m = _match_pair_subpixel(
-                prev_hp, cur_hp, -pred_dx, -pred_dy,
-                search_rx=48, search_ry=avail_ry, ds=2,
-                suppress_zero_shift=suppress_zero,
-            )
-            if m is not None:
-                fdx, fdy, corr, pstd, margin = m
-                meas_dx = -fdx
-                meas_dy = -fdy
-                # Accept strong correlation OR unambiguous high-margin low-texture match
-                corr_ok = (
-                    (corr >= min_corr and margin >= min_peak_margin)
-                    or (corr >= max(0.60, min_corr - 0.14) and margin >= max(0.05, min_peak_margin))
-                    or (corr >= 0.42 and margin >= max(0.09, min_peak_margin * 1.6))
-                )
-                if pstd >= 2.5 and corr_ok:
-                    if suppress_zero and np.hypot(meas_dx, meas_dy) < 12.0:
-                        rejected_static += 1
-                    elif abs(meas_dx - pred_dx) < 44.0 and abs(meas_dy - pred_dy) < (avail_ry - 5.0):
-                        dy_mm = float(stage_y_mm[f_idx] - stage_y_mm[prev_fidx])
-                        raw_edges_by_seg[cur_seg].append(
-                            (k_prev, k_cur, meas_dx, meas_dy, corr, margin, dy_mm, avail_ry)
-                        )
-                        if (not is_endpoint) and abs(dy_mm) > 0.12 and abs(meas_dy) > 80.0 and corr >= min_corr and margin >= max(0.06, min_peak_margin):
-                            obs_scales_y.append(meas_dy / dy_mm)
-                            obs_tilts_x.append(meas_dx / meas_dy)
-                    else:
-                        rejected_outlier += 1
-                elif pstd >= 2.5 and corr >= max(0.60, min_corr - 0.14) and margin < min_peak_margin:
-                    rejected_ambig += 1
-
-        prev_hp = cur_hp
-        prev_fidx = f_idx
-        prev_seg = cur_seg
-    prev_hp = None
+    n_workers_s1 = min(8, len(seg_ids), max(1, os.cpu_count() or 4)) if n_kf > 400 else 1
+    if n_workers_s1 > 1:
+        with ThreadPoolExecutor(max_workers=n_workers_s1) as pool:
+            done_cnt = 0
+            for sid, edges, r_stds_local, sy_l, tx_l, ra, rs, ro in pool.map(_process_strip_step1, seg_ids):
+                raw_edges_by_seg[sid] = edges
+                for pos_i, val in r_stds_local:
+                    right_band_stds[pos_i] = val
+                obs_scales_y.extend(sy_l)
+                obs_tilts_x.extend(tx_l)
+                rejected_ambig += ra
+                rejected_static += rs
+                rejected_outlier += ro
+                done_cnt += 1
+                if (done_cnt % 10) == 0 or done_cnt == len(seg_ids):
+                    print(f"  Step 1 progress: {done_cnt}/{len(seg_ids)} strips ({time.perf_counter() - t_s1:.1f}s)...", flush=True)
+    else:
+        for sid in seg_ids:
+            _, edges, r_stds_local, sy_l, tx_l, ra, rs, ro = _process_strip_step1(sid)
+            raw_edges_by_seg[sid] = edges
+            for pos_i, val in r_stds_local:
+                right_band_stds[pos_i] = val
+            obs_scales_y.extend(sy_l)
+            obs_tilts_x.extend(tx_l)
+            rejected_ambig += ra
+            rejected_static += rs
+            rejected_outlier += ro
 
     print(f"  Rejected edges: ambiguous/periodic={rejected_ambig}, static-dust={rejected_static}, outlier={rejected_outlier}")
 
@@ -704,23 +971,9 @@ def stitch_scan(
             needed_left.update(f2s)
         seam_plans.append((i, s1, s2, ov_w, px0, px1, pair_list))
 
-    needed_all = needed_right | needed_left
     cache_r_px0 = min([r_px0] + [p[4] for p in seam_plans]) if seam_plans else r_px0
     right_cache: dict[int, np.ndarray] = {}
     left_cache: dict[int, np.ndarray] = {}
-    if needed_all:
-        print(f"  Caching overlap bands for {len(needed_all)}/{n_kf} keyframes...", flush=True)
-        for f_idx in sorted(needed_all):
-            if f_idx not in kf_encoded:
-                continue
-            bgr = _get_kf_bgr(f_idx)
-            hp = _highpass_channel(bgr, bg_median, best_chan)
-            if f_idx in needed_right:
-                right_cache[f_idx] = hp[:, cache_r_px0:W].astype(np.float16)
-            if f_idx in needed_left:
-                left_cache[f_idx] = hp[:, 0:left_crop_w].astype(np.float16)
-            del hp, bgr
-
     seam_edges: list[tuple[int, int, float, float, float]] = []
     # Verified keyframe-to-keyframe seam constraints for Step 2b global refinement:
     # (f1, f2, meas_dx_f2_minus_f1, meas_dy_f2_minus_f1, weight)
@@ -824,7 +1077,22 @@ def stitch_scan(
         ]
         return inlier_cnt, len(dxs), inlier_med_corr, m_dx, m_dy, std_dx, std_dy, inlier_edges
 
+    # Process one seam at a time so overlap caches stay < 60 MB even for 80+ strip scans
     for i, s1, s2, ov_w, px0, px1, pair_list in seam_plans:
+        right_cache.clear()
+        left_cache.clear()
+        seam_r = {f1 for f1, _ in pair_list}
+        seam_l = {f2 for _, f2s in pair_list for f2 in f2s}
+        for f_idx in sorted(seam_r | seam_l):
+            if f_idx not in kf_store:
+                continue
+            bgr = _get_kf_bgr(f_idx)
+            hp = _highpass_channel(bgr, bg_median, best_chan)
+            if f_idx in seam_r:
+                right_cache[f_idx] = hp[:, cache_r_px0:W].astype(np.float16)
+            if f_idx in seam_l:
+                left_cache[f_idx] = hp[:, 0:left_crop_w].astype(np.float16)
+            del hp, bgr
         is_narrow = ov_w < 120
         inlier_cnt, n_obs, med_c, m_dx, m_dy, std_dx, std_dy, inlier_edges = _match_seam(
             px0, px1, pair_list,
@@ -972,7 +1240,7 @@ def stitch_scan(
               f"intra rms={np.sqrt(np.mean(np.square(intra_res_after))):.2f} px")
 
     # --- Pass 3: Streaming subpixel center-weighted (cosine^4 + bicubic) blending of keyframes ---
-    print("\n--- Step 3: Streaming subpixel keyframe blending ---")
+    print("\n--- Step 3: Streaming subpixel keyframe blending ---", flush=True)
     chosen_set: set[int] = set(chosen_kfs)
     min_x_px = int(np.floor(min(pos_x[f] for f in chosen_set)))
     min_y_px = int(np.floor(min(pos_y[f] for f in chosen_set)))
@@ -984,98 +1252,149 @@ def stitch_scan(
     out_h = max(1, max_y_px - min_y_px)
     base_weight = _make_feather_weight(H, W, power=4.0)
 
-    max_band_pixels = 100_000_000
-    if out_w * out_h <= max_band_pixels:
-        band_height = out_h
-    else:
-        band_height = max(H, max_band_pixels // out_w)
-
-    out_img = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
-    blended_total = 0
-    valid_pixels = 0
-
-    num_bands = (out_h + band_height - 1) // band_height
-    if num_bands > 1:
-        print(f"  Large canvas ({out_w}x{out_h}): blending {len(chosen_set)} keyframes in {num_bands} Y-bands of {band_height} px.")
-
-    for band_idx in range(num_bands):
-        by0 = band_idx * band_height
-        by1 = min(out_h, by0 + band_height)
-        bh = by1 - by0
-
-        band_frames = {
-            f_idx for f_idx in chosen_set
-            if pos_y[f_idx] + H + 1 > by0 and pos_y[f_idx] < by1
-        }
-        if not band_frames:
-            continue
-
-        accum_bgr = np.zeros((bh, out_w, 3), dtype=np.float32)
-        accum_w = np.zeros((bh, out_w), dtype=np.float32)
-
-        for f_idx in sorted(band_frames):
-            if f_idx not in kf_encoded:
-                continue
-            bgr = _get_kf_bgr(f_idx)
-            x_f = float(pos_x[f_idx])
-            y_f = float(pos_y[f_idx])
-            ix = int(np.floor(x_f))
-            iy = int(np.floor(y_f))
-            fx = x_f - ix
-            fy = y_f - iy
-
-            tw, th = W + 1, H + 1
-            cx0 = max(0, ix)
-            cy0 = max(by0, iy)
-            cx1 = min(out_w, ix + tw)
-            cy1 = min(by1, iy + th)
-            if cx1 <= cx0 or cy1 <= cy0:
-                continue
-
-            img_f = bgr.astype(np.float32)
-            if gain_map is not None:
-                img_f *= gain_map
-
-            M = np.array([[1.0, 0.0, fx], [0.0, 1.0, fy]], dtype=np.float32)
-            shifted_bgr = cv2.warpAffine(img_f, M, (tw, th), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-            shifted_w = cv2.warpAffine(base_weight, M, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-            np.clip(shifted_bgr, 0.0, 255.0, out=shifted_bgr)
-
-            sx0 = cx0 - ix
-            sy0 = cy0 - iy
-            sx1 = cx1 - ix
-            sy1 = cy1 - iy
-
-            w_crop = shifted_w[sy0:sy1, sx0:sx1]
-            accum_bgr[cy0 - by0:cy1 - by0, cx0:cx1] += shifted_bgr[sy0:sy1, sx0:sx1] * w_crop[:, :, None]
-            accum_w[cy0 - by0:cy1 - by0, cx0:cx1] += w_crop
-            blended_total += 1
-
-        valid = accum_w > 1e-6
-        valid_pixels += int(np.sum(valid))
-        band_out = out_img[by0:by1]
-        band_out[valid] = np.clip(accum_bgr[valid] / accum_w[valid, None], 0.0, 255.0).astype(np.uint8)
-        del accum_bgr, accum_w, valid
-        gc.collect()
-
     if output_path is None:
         output_path = scan_dir / "scan_composite_stitched.tif"
 
-    ok = cv2.imwrite(str(output_path), out_img, [cv2.IMWRITE_TIFF_COMPRESSION, 5])
-    if not ok:
-        ok = cv2.imwrite(str(output_path), out_img)
-    if not ok:
-        raise RuntimeError(f"Failed to write {output_path}")
+    raw_rgb_bytes = out_w * out_h * 3
+    use_streaming_bigtiff = raw_rgb_bytes >= 1_500_000_000
+    rows_per_strip = 64
+    max_band_pixels = 75_000_000 if use_streaming_bigtiff else 100_000_000
+    if out_w * out_h <= max_band_pixels and not use_streaming_bigtiff:
+        band_height = out_h
+    else:
+        raw_bh = max(rows_per_strip, max_band_pixels // out_w)
+        band_height = max(rows_per_strip, (raw_bh // rows_per_strip) * rows_per_strip)
+
+    out_img: np.ndarray | None = None
+    tiff_writer: _StreamingBigTiffWriter | None = None
+    overview_img: np.ndarray | None = None
+    ov_scale = 1.0
+    if save_debug_dir is not None:
+        save_debug_dir.mkdir(parents=True, exist_ok=True)
+        ov_scale = min(1.0 / 16.0, 4096.0 / float(max(out_w, out_h))) if max(out_w, out_h) > 4096 else 1.0
+        ov_w = max(1, int(round(out_w * ov_scale)))
+        ov_h = max(1, int(round(out_h * ov_scale)))
+        overview_img = np.full((ov_h, ov_w, 3), 255, dtype=np.uint8)
+
+    if use_streaming_bigtiff:
+        tiff_writer = _StreamingBigTiffWriter(output_path, out_w, out_h, rows_per_strip=rows_per_strip, compress_level=3)
+    else:
+        out_img = np.full((out_h, out_w, 3), 255, dtype=np.uint8)
+
+    blended_total = 0
+    valid_pixels = 0
+    num_bands = (out_h + band_height - 1) // band_height
+    if num_bands > 1 or use_streaming_bigtiff:
+        mode_str = "streaming BigTIFF" if use_streaming_bigtiff else "in-RAM TIFF"
+        print(f"  Large canvas ({out_w}x{out_h}, {raw_rgb_bytes / 1e9:.2f} GB raw): blending {len(chosen_set)} keyframes "
+              f"in {num_bands} Y-bands of {band_height} px ({mode_str}).", flush=True)
+
+    # For large debug runs, save 3 full-res 1:1 verification crops directly from blended bands
+    crop_bands = {num_bands // 4, num_bands // 2, (3 * num_bands) // 4} if (save_debug_dir is not None and num_bands >= 4) else set()
+    t_blend = time.perf_counter()
+
+    try:
+        for band_idx in range(num_bands):
+            by0 = band_idx * band_height
+            by1 = min(out_h, by0 + band_height)
+            bh = by1 - by0
+
+            band_frames = {
+                f_idx for f_idx in chosen_set
+                if pos_y[f_idx] + H + 1 > by0 and pos_y[f_idx] < by1
+            }
+
+            if band_frames:
+                accum_bgr = np.zeros((bh, out_w, 3), dtype=np.float32)
+                accum_w = np.zeros((bh, out_w), dtype=np.float32)
+
+                for f_idx in sorted(band_frames):
+                    if f_idx not in kf_store:
+                        continue
+                    bgr = _get_kf_bgr(f_idx)
+                    x_f = float(pos_x[f_idx])
+                    y_f = float(pos_y[f_idx])
+                    ix = int(np.floor(x_f))
+                    iy = int(np.floor(y_f))
+                    fx = x_f - ix
+                    fy = y_f - iy
+
+                    tw, th = W + 1, H + 1
+                    cx0 = max(0, ix)
+                    cy0 = max(by0, iy)
+                    cx1 = min(out_w, ix + tw)
+                    cy1 = min(by1, iy + th)
+                    if cx1 <= cx0 or cy1 <= cy0:
+                        continue
+
+                    img_f = bgr.astype(np.float32)
+                    if gain_map is not None:
+                        img_f *= gain_map
+
+                    M = np.array([[1.0, 0.0, fx], [0.0, 1.0, fy]], dtype=np.float32)
+                    shifted_bgr = cv2.warpAffine(img_f, M, (tw, th), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+                    shifted_w = cv2.warpAffine(base_weight, M, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+                    np.clip(shifted_bgr, 0.0, 255.0, out=shifted_bgr)
+
+                    sx0 = cx0 - ix
+                    sy0 = cy0 - iy
+                    sx1 = cx1 - ix
+                    sy1 = cy1 - iy
+
+                    w_crop = shifted_w[sy0:sy1, sx0:sx1]
+                    accum_bgr[cy0 - by0:cy1 - by0, cx0:cx1] += shifted_bgr[sy0:sy1, sx0:sx1] * w_crop[:, :, None]
+                    accum_w[cy0 - by0:cy1 - by0, cx0:cx1] += w_crop
+                    blended_total += 1
+
+                valid = accum_w > 1e-6
+                valid_pixels += int(np.sum(valid))
+                if out_img is not None:
+                    band_out = out_img[by0:by1]
+                else:
+                    band_out = np.full((bh, out_w, 3), 255, dtype=np.uint8)
+                band_out[valid] = np.clip(accum_bgr[valid] / accum_w[valid, None], 0.0, 255.0).astype(np.uint8)
+                del accum_bgr, accum_w, valid
+            else:
+                band_out = out_img[by0:by1] if out_img is not None else np.full((bh, out_w, 3), 255, dtype=np.uint8)
+
+            if overview_img is not None:
+                oy0 = int(round(by0 * ov_scale))
+                oy1 = min(overview_img.shape[0], max(oy0 + 1, int(round(by1 * ov_scale))))
+                if oy1 > oy0:
+                    overview_img[oy0:oy1] = cv2.resize(band_out, (overview_img.shape[1], oy1 - oy0), interpolation=cv2.INTER_AREA)
+
+            if band_idx in crop_bands and save_debug_dir is not None:
+                cw = min(2000, out_w)
+                cx_mid = max(0, (out_w - cw) // 2)
+                cv2.imwrite(str(save_debug_dir / f"{scan_dir.name}_band{band_idx:03d}_crop1to1.png"), band_out[:, cx_mid:cx_mid + cw])
+
+            if tiff_writer is not None:
+                tiff_writer.write_band_bgr(band_out)
+                del band_out
+            gc.collect()
+
+            if num_bands >= 8 and (((band_idx + 1) % 5) == 0 or band_idx + 1 == num_bands):
+                dt = time.perf_counter() - t_blend
+                eta = dt * (num_bands - band_idx - 1) / (band_idx + 1)
+                print(f"  Blended & wrote band {band_idx + 1}/{num_bands} ({100.0 * (band_idx + 1) / num_bands:.0f}%, {dt:.1f}s elapsed, ~{eta:.0f}s left)...", flush=True)
+    finally:
+        if tiff_writer is not None:
+            tiff_writer.close()
+
+    if out_img is not None:
+        ok = cv2.imwrite(str(output_path), out_img, [cv2.IMWRITE_TIFF_COMPRESSION, 5])
+        if not ok:
+            ok = cv2.imwrite(str(output_path), out_img)
+        if not ok:
+            raise RuntimeError(f"Failed to write {output_path}")
 
     elapsed = time.perf_counter() - t0
     coverage = 100.0 * valid_pixels / float(out_w * out_h)
     print(f"Saved {output_path} ({out_w}x{out_h}, {len(chosen_set)} keyframes / {blended_total} tile writes, "
-          f"coverage={coverage:.2f}%, {output_path.stat().st_size/1e6:.2f} MB) in {elapsed:.1f}s")
+          f"coverage={coverage:.2f}%, {output_path.stat().st_size/1e6:.2f} MB) in {elapsed:.1f}s", flush=True)
 
-    if save_debug_dir is not None:
-        save_debug_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(save_debug_dir / f"{scan_dir.name}_stitched_overview.png"),
-                    cv2.resize(out_img, (max(1, out_w // 16), max(1, out_h // 16)), interpolation=cv2.INTER_AREA))
+    if save_debug_dir is not None and overview_img is not None:
+        cv2.imwrite(str(save_debug_dir / f"{scan_dir.name}_stitched_overview.png"), overview_img)
 
     return output_path
 

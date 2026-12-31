@@ -41,7 +41,7 @@ axes:
   x: 
     steps_per_mm: 400.000000
     max_rate_mm_per_min: 3000.000000
-    acceleration_mm_per_sec2: 20.000000
+    acceleration_mm_per_sec2: 5.000000
     max_travel_mm: 145.000000
     soft_limits: true
     homing: 
@@ -84,7 +84,7 @@ axes:
   y: 
     steps_per_mm: 400.000000
     max_rate_mm_per_min: 3000.000000
-    acceleration_mm_per_sec2: 20.000000
+    acceleration_mm_per_sec2: 5.000000
     max_travel_mm: 145.000000
     soft_limits: true
     homing: 

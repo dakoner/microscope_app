@@ -28,9 +28,11 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -406,6 +408,12 @@ private:
     };
     struct ScanCompositeBuffer {
         static constexpr int kTileSize = 512;
+        // Cap in-RAM composite tiles to ~1 GiB (1024 * 512x512 * 4B = 1 GiB) so
+        // large full-plate scans never exhaust system RAM or trigger OS paging stalls.
+        // Evicted tiles spill transparently to a temporary file in the scan directory
+        // and reload on demand if touched again or during final BigTIFF export.
+        static constexpr std::size_t kMaxResidentTiles = 1024;
+        static constexpr std::size_t kMaxStampQueueDepth = 256;
         int widthPx = 0;
         int heightPx = 0;
         int tilesX = 0;
@@ -417,8 +425,19 @@ private:
         int cameraRotationDeg = 0;
         std::vector<std::unique_ptr<ScanCompositeTile>> tiles;
 
+        // LRU disk-spill cache state (accessed exclusively by stampThread while stamping,
+        // and by the finalizer thread after finishStamping() joins stampThread).
+        QString spillFilePath;
+        std::FILE *spillFile = nullptr;
+        std::int64_t spillWritePos = 0;
+        std::size_t spillEvictions = 0;
+        std::vector<std::int64_t> tileSpillOffsets;
+        std::list<std::size_t> lruList;
+        std::vector<std::list<std::size_t>::iterator> lruPos;
+        std::vector<std::uint8_t> inLru;
+
         // Background stamping state so 1280x1024 Voronoi compositing & tile allocations
-        // never block the GUI thread during high-speed 1000 mm/min scans.
+        // never block the GUI thread during high-speed 3000 mm/min scans.
         std::mutex stampMutex;
         std::condition_variable stampCv;
         std::deque<ScanCompositeStamp> stampQueue;
@@ -429,7 +448,11 @@ private:
         std::vector<std::uint16_t> weightLutX;
         std::vector<std::uint16_t> weightLutY;
 
-        ~ScanCompositeBuffer() { finishStamping(false); }
+        ~ScanCompositeBuffer()
+        {
+            finishStamping(false);
+            closeAndRemoveSpillFile();
+        }
 
         bool isValid() const { return widthPx > 0 && heightPx > 0 && !tiles.empty(); }
         int tileWidth(int tx) const
@@ -442,6 +465,18 @@ private:
             const int rem = heightPx - ty * kTileSize;
             return rem < kTileSize ? rem : kTileSize;
         }
+        static bool seekFile64(std::FILE *fp, std::int64_t offset)
+        {
+#ifdef _WIN32
+            return _fseeki64(fp, offset, SEEK_SET) == 0;
+#else
+            return fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+        }
+        bool openSpillFileLocked();
+        void evictLruTile();
+        ScanCompositeTile &ensureTileResident(int tx, int ty);
+        void closeAndRemoveSpillFile();
         void finishStamping(bool drainPending)
         {
             {

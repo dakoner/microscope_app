@@ -225,7 +225,7 @@ static void appendPlainTextBlock(QPlainTextEdit *widget, const QString &text)
 }
 
 template <typename CompositeBuffer>
-static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
+static bool saveScanCompositeTilesAsBigTiff(CompositeBuffer &buffer,
                                             const QString &outputPath,
                                             QString *errorMessage)
 {
@@ -233,6 +233,10 @@ static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
         if (errorMessage)
             *errorMessage = QStringLiteral("composite buffer is empty");
         return false;
+    }
+
+    if (buffer.spillFile) {
+        std::fflush(buffer.spillFile);
     }
 
     const QByteArray encodedPath = QFile::encodeName(outputPath);
@@ -265,29 +269,74 @@ static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
     } else {
         std::vector<std::uint8_t> scanline(static_cast<std::size_t>(width) * 3, 255);
         constexpr int kTile = CompositeBuffer::kTileSize;
-        for (int row = 0; row < buffer.heightPx; ++row) {
-            const int ty = row / kTile;
-            const int localY = row - ty * kTile;
+        std::vector<std::vector<std::uint8_t>> spilledRowRgb(static_cast<std::size_t>(buffer.tilesX));
+
+        for (int ty = 0; ty < buffer.tilesY && ok; ++ty) {
+            const int tileH = buffer.tileHeight(ty);
+
+            // Load only the RGB bytes for any spilled tiles in this tile row.
             for (int tx = 0; tx < buffer.tilesX; ++tx) {
-                const int tileW = buffer.tileWidth(tx);
-                const std::size_t sliceBytes = static_cast<std::size_t>(tileW) * 3;
-                std::uint8_t *dst = scanline.data() + static_cast<std::size_t>(tx) * kTile * 3;
-                const auto &tilePtr =
-                    buffer.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buffer.tilesX) +
-                                 static_cast<std::size_t>(tx)];
-                if (tilePtr && !tilePtr->rgb.empty()) {
-                    const std::uint8_t *src =
-                        tilePtr->rgb.data() + static_cast<std::size_t>(localY) * sliceBytes;
-                    std::memcpy(dst, src, sliceBytes);
-                } else {
-                    std::memset(dst, 255, sliceBytes);
+                spilledRowRgb[static_cast<std::size_t>(tx)].clear();
+                const std::size_t idx =
+                    static_cast<std::size_t>(ty) * static_cast<std::size_t>(buffer.tilesX) +
+                    static_cast<std::size_t>(tx);
+                const auto &tilePtr = buffer.tiles[idx];
+                if ((!tilePtr || tilePtr->rgb.empty()) &&
+                    idx < buffer.tileSpillOffsets.size() &&
+                    buffer.tileSpillOffsets[idx] >= 0 &&
+                    buffer.spillFile) {
+                    const std::size_t rgbBytes =
+                        static_cast<std::size_t>(buffer.tileWidth(tx)) *
+                        static_cast<std::size_t>(tileH) * 3;
+                    auto &bufRgb = spilledRowRgb[static_cast<std::size_t>(tx)];
+                    bufRgb.resize(rgbBytes, 255);
+                    if (CompositeBuffer::seekFile64(buffer.spillFile, buffer.tileSpillOffsets[idx])) {
+                        if (std::fread(bufRgb.data(), 1, rgbBytes, buffer.spillFile) != rgbBytes) {
+                            std::fill(bufRgb.begin(), bufRgb.end(), 255);
+                        }
+                    } else {
+                        std::fill(bufRgb.begin(), bufRgb.end(), 255);
+                    }
                 }
             }
 
-            if (TIFFWriteScanline(tiff, scanline.data(), static_cast<uint32_t>(row), 0) != 1) {
-                ok = false;
-                failureReason = QString("failed while writing row %1").arg(row);
-                break;
+            for (int localY = 0; localY < tileH; ++localY) {
+                const int row = ty * kTile + localY;
+                for (int tx = 0; tx < buffer.tilesX; ++tx) {
+                    const int tileW = buffer.tileWidth(tx);
+                    const std::size_t sliceBytes = static_cast<std::size_t>(tileW) * 3;
+                    std::uint8_t *dst = scanline.data() + static_cast<std::size_t>(tx) * kTile * 3;
+                    const std::size_t idx =
+                        static_cast<std::size_t>(ty) * static_cast<std::size_t>(buffer.tilesX) +
+                        static_cast<std::size_t>(tx);
+                    const auto &tilePtr = buffer.tiles[idx];
+                    if (tilePtr && !tilePtr->rgb.empty()) {
+                        const std::uint8_t *src =
+                            tilePtr->rgb.data() + static_cast<std::size_t>(localY) * sliceBytes;
+                        std::memcpy(dst, src, sliceBytes);
+                    } else if (!spilledRowRgb[static_cast<std::size_t>(tx)].empty()) {
+                        const std::uint8_t *src =
+                            spilledRowRgb[static_cast<std::size_t>(tx)].data() +
+                            static_cast<std::size_t>(localY) * sliceBytes;
+                        std::memcpy(dst, src, sliceBytes);
+                    } else {
+                        std::memset(dst, 255, sliceBytes);
+                    }
+                }
+
+                if (TIFFWriteScanline(tiff, scanline.data(), static_cast<uint32_t>(row), 0) != 1) {
+                    ok = false;
+                    failureReason = QString("failed while writing row %1").arg(row);
+                    break;
+                }
+            }
+
+            // Release resident tiles in this finished row immediately so RAM drops as we export.
+            for (int tx = 0; tx < buffer.tilesX; ++tx) {
+                const std::size_t idx =
+                    static_cast<std::size_t>(ty) * static_cast<std::size_t>(buffer.tilesX) +
+                    static_cast<std::size_t>(tx);
+                buffer.tiles[idx].reset();
             }
         }
     }
@@ -295,6 +344,7 @@ static bool saveScanCompositeTilesAsBigTiff(const CompositeBuffer &buffer,
     if (TIFFClose(tiff), !ok && errorMessage)
         *errorMessage = failureReason;
 
+    buffer.closeAndRemoveSpillFile();
     return ok;
 }
 
@@ -6463,8 +6513,6 @@ bool MainWindow::setupNextScanRegion()
     }
 
     m_pendingScanFrames.clear();
-    resetScanCompositeBuffer();
-    initializeScanCompositeBuffer(imgW, imgH);
     m_scanSessionTimestamp = QDateTime::currentSecsSinceEpoch();
     QDir videosDir(resolveOutputBaseDir());
     videosDir.mkpath(".");
@@ -6473,6 +6521,8 @@ bool MainWindow::setupNextScanRegion()
             .arg(m_scanRegionIndex + 1, 2, 10, QChar('0'))
             .arg(m_scanSessionTimestamp));
     QDir().mkpath(m_scanVideoOutputDir);
+    resetScanCompositeBuffer();
+    initializeScanCompositeBuffer(imgW, imgH);
     log(QString("Scan output directory: %1").arg(QDir(m_scanVideoOutputDir).absolutePath()));
     m_scanFrameMetadata.clear();
     m_scanVideoFilename.clear();
@@ -6699,6 +6749,112 @@ void MainWindow::appendScanFrameMetadata(int imageWidth, int imageHeight,
     m_scanFrameMetadata.push_back(entry);
 }
 
+bool MainWindow::ScanCompositeBuffer::openSpillFileLocked()
+{
+    if (spillFile) {
+        return true;
+    }
+    if (spillFilePath.isEmpty()) {
+        spillFilePath = QDir::temp().filePath(
+            QString("microscope_scan_spill_%1.bin").arg(reinterpret_cast<quintptr>(this)));
+    }
+#ifdef _WIN32
+    spillFile = _wfopen(spillFilePath.toStdWString().c_str(), L"w+b");
+#else
+    const QByteArray encoded = QFile::encodeName(spillFilePath);
+    spillFile = std::fopen(encoded.constData(), "w+b");
+#endif
+    if (spillFile) {
+        std::setvbuf(spillFile, nullptr, _IOFBF, 1024 * 1024);
+    }
+    return spillFile != nullptr;
+}
+
+void MainWindow::ScanCompositeBuffer::closeAndRemoveSpillFile()
+{
+    if (spillFile) {
+        std::fclose(spillFile);
+        spillFile = nullptr;
+    }
+    if (!spillFilePath.isEmpty() && QFile::exists(spillFilePath)) {
+        QFile::remove(spillFilePath);
+    }
+}
+
+void MainWindow::ScanCompositeBuffer::evictLruTile()
+{
+    if (lruList.empty()) {
+        return;
+    }
+    const std::size_t evIdx = lruList.back();
+    lruList.pop_back();
+    inLru[evIdx] = 0;
+
+    auto &slot = tiles[evIdx];
+    if (!slot) {
+        return;
+    }
+    if (openSpillFileLocked()) {
+        const std::size_t rgbBytes = slot->rgb.size();
+        const std::size_t covBytes = slot->cov.size();
+        const std::int64_t slotBytes = static_cast<std::int64_t>(rgbBytes + covBytes);
+        if (tileSpillOffsets[evIdx] < 0) {
+            tileSpillOffsets[evIdx] = spillWritePos;
+            spillWritePos += slotBytes;
+        }
+        if (seekFile64(spillFile, tileSpillOffsets[evIdx])) {
+            std::fwrite(slot->rgb.data(), 1, rgbBytes, spillFile);
+            std::fwrite(slot->cov.data(), 1, covBytes, spillFile);
+            ++spillEvictions;
+        }
+    }
+    slot.reset();
+}
+
+MainWindow::ScanCompositeTile &MainWindow::ScanCompositeBuffer::ensureTileResident(int tx, int ty)
+{
+    const std::size_t idx =
+        static_cast<std::size_t>(ty) * static_cast<std::size_t>(tilesX) +
+        static_cast<std::size_t>(tx);
+    auto &slot = tiles[idx];
+    if (slot) {
+        if (inLru[idx]) {
+            lruList.splice(lruList.begin(), lruList, lruPos[idx]);
+        }
+        return *slot;
+    }
+
+    while (lruList.size() >= kMaxResidentTiles) {
+        evictLruTile();
+    }
+
+    const std::size_t pxCount =
+        static_cast<std::size_t>(tileWidth(tx)) * static_cast<std::size_t>(tileHeight(ty));
+    const std::size_t rgbBytes = pxCount * 3;
+    const std::size_t covBytes = pxCount;
+
+    slot = std::make_unique<ScanCompositeTile>();
+    bool reloaded = false;
+    if (tileSpillOffsets[idx] >= 0 && spillFile) {
+        slot->rgb.resize(rgbBytes);
+        slot->cov.resize(covBytes);
+        if (seekFile64(spillFile, tileSpillOffsets[idx]) &&
+            std::fread(slot->rgb.data(), 1, rgbBytes, spillFile) == rgbBytes &&
+            std::fread(slot->cov.data(), 1, covBytes, spillFile) == covBytes) {
+            reloaded = true;
+        }
+    }
+    if (!reloaded) {
+        slot->rgb.assign(rgbBytes, 255);
+        slot->cov.assign(covBytes, 0);
+    }
+
+    lruList.push_front(idx);
+    lruPos[idx] = lruList.begin();
+    inLru[idx] = 1;
+    return *slot;
+}
+
 template <typename CompositeBuffer>
 static void stampFrameIntoScanCompositeBuffer(CompositeBuffer &buf,
                                               const QImage &image,
@@ -6766,14 +6922,7 @@ static void stampFrameIntoScanCompositeBuffer(CompositeBuffer &buf,
             const int x0 = std::max(intersection.left(), tileOriginX);
             const int x1 = std::min(intersection.right(), tileOriginX + tileW - 1);
 
-            auto &tileSlot = buf.tiles[static_cast<std::size_t>(ty) * static_cast<std::size_t>(buf.tilesX) +
-                                       static_cast<std::size_t>(tx)];
-            if (!tileSlot) {
-                tileSlot = std::make_unique<typename std::remove_reference<decltype(*tileSlot)>::type>();
-                tileSlot->rgb.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH) * 3, 255);
-                tileSlot->cov.assign(static_cast<std::size_t>(tileW) * static_cast<std::size_t>(tileH), 0);
-            }
-            auto &tile = *tileSlot;
+            auto &tile = buf.ensureTileResident(tx, ty);
 
             for (int destY = y0; destY <= y1; ++destY) {
                 const int srcY = destY - frameRect.y();
@@ -6826,8 +6975,9 @@ void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
     const int widthPx = std::max(1, static_cast<int>(std::ceil((m_scanXMax - m_scanXMin) * scaleX)));
     const int heightPx = std::max(1, static_cast<int>(std::ceil((m_scanYMax - m_scanYMin) * scaleY)));
 
-    // Sparse on-demand tiled buffer + dedicated background stamping thread so
-    // full-res Voronoi compositing & tile allocations never stall the GUI thread.
+    // Sparse on-demand tiled buffer with 1 GiB LRU disk spill + dedicated
+    // background stamping thread so full-res Voronoi compositing & tile
+    // allocations never stall the GUI thread or exhaust RAM on gigapixel scans.
     auto buffer = std::make_shared<ScanCompositeBuffer>();
     buffer->widthPx = widthPx;
     buffer->heightPx = heightPx;
@@ -6838,8 +6988,15 @@ void MainWindow::initializeScanCompositeBuffer(int imageWidth, int imageHeight)
     buffer->scanXMin = m_scanXMin;
     buffer->scanYMin = m_scanYMin;
     buffer->cameraRotationDeg = m_scanCameraRotationDeg;
-    buffer->tiles.resize(static_cast<std::size_t>(buffer->tilesX) *
-                         static_cast<std::size_t>(buffer->tilesY));
+    const std::size_t totalTiles =
+        static_cast<std::size_t>(buffer->tilesX) * static_cast<std::size_t>(buffer->tilesY);
+    buffer->tiles.resize(totalTiles);
+    buffer->tileSpillOffsets.assign(totalTiles, -1);
+    buffer->lruPos.resize(totalTiles);
+    buffer->inLru.assign(totalTiles, 0);
+    if (!m_scanVideoOutputDir.isEmpty()) {
+        buffer->spillFilePath = QDir(m_scanVideoOutputDir).filePath(".scan_composite_spill.bin");
+    }
 
     ScanCompositeBuffer *rawBuf = buffer.get();
     buffer->stampThread = std::thread([rawBuf]() {
@@ -6904,6 +7061,10 @@ void MainWindow::updateScanCompositeBuffer(const QImage &image, double stageXmm,
 
     {
         std::lock_guard<std::mutex> lock(m_scanCompositeBuffer->stampMutex);
+        // Bound pending stamp queue RAM (~1 GiB max) if disk spill momentarily lags.
+        while (m_scanCompositeBuffer->stampQueue.size() >= ScanCompositeBuffer::kMaxStampQueueDepth) {
+            m_scanCompositeBuffer->stampQueue.pop_front();
+        }
         m_scanCompositeBuffer->stampQueue.push_back(ScanCompositeStamp{image, stageXmm, stageYmm});
     }
     m_scanCompositeBuffer->stampCv.notify_one();
